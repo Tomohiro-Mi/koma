@@ -55,6 +55,22 @@ private func difference(_ a: [Float], _ b: [Float]) -> Double { Double(vDSP.mean
         for i in list.indices { for j in 0..<i { #expect(difference(list[i].1, list[j].1) > 0.5, "\(list[i].0) と \(list[j].0) が同じ") } }
     }
 
+    /// 縦の写真の余白ぼかしが、端まで均一であること（端数の画素が透けて片側だけ暗くなったことがある）
+    @Test func blurredMarginIsEven() throws {
+        for (w, h) in [(1080, 1440), (1203, 1597), (777, 1013)] {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("koma-even-\(w).png")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let rect = CGRect(x: 0, y: 0, width: w, height: h)
+            try FrameRenderer.shared.context.writePNGRepresentation(of: CIImage(color: CIColor(red: 0.8, green: 0.5, blue: 0.4)).cropped(to: rect), to: url, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+            let m = MediaItem(kind: .photo, path: url.path, name: "", width: w, height: h)
+            var p = Project(name: ""); p.media = [m]
+            var c = Clip(content: .media(m.id), start: 0, duration: 30, name: ""); c.fit = .blurFill
+            p.insertInMain([c], at: 0)
+            let px = pixels(FrameRenderer.shared.render(RenderPlan(p), frame: 10, size: small) { _ in nil })
+            let at = { (x: Int, y: Int) in px[(y * 160 + x) * 4] }
+            for y in [0, 45, 89] { for x in [0, 1, 20, 140, 158, 159] { #expect(abs(at(x, y) - at(10, 45)) < 3, "\(w)×\(h) の (\(x), \(y))") } }
+        }
+    }
     @Test func fontsExist() {
         for f in FontCatalog.all { #expect(CTFontCopyPostScriptName(CTFontCreateWithName(f.id as CFString, 20, nil)) as String == f.id) }
     }

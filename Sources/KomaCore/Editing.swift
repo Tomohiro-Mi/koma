@@ -306,7 +306,7 @@ public extension Project {
     // MARK: 削除
 
     mutating func delete(_ ids: Set<UUID>, ripple: Bool = false) {
-        let targets = ids.filter { id in locate(id).map { !tracks[$0.track].isLocked } ?? false }
+        let targets = ids.intersection(tracks.filter { !$0.isLocked }.flatMap(\.clips).map(\.id))
         guard !targets.isEmpty else { return }
         editingMain { p in
             for t in p.tracks.indices {

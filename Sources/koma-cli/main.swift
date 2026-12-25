@@ -69,6 +69,10 @@ case "samples":
     let folder = URL(fileURLWithPath: arguments.count > 1 ? arguments[1] : "samples")
     do { try await SampleMedia.make(in: folder, photos: option("photos").flatMap(Int.init) ?? 36, movies: option("movies").flatMap(Int.init) ?? 6) } catch { fail("失敗: \(error)") }
     print(folder.path)
+case "icon":
+    // koma-cli icon <file.iconset>
+    guard arguments.count > 1 else { fail("保存先を指定してください") }
+    for (name, px) in [("16x16", 16), ("16x16@2x", 32), ("32x32", 32), ("32x32@2x", 64), ("128x128", 128), ("128x128@2x", 256), ("256x256", 256), ("256x256@2x", 512), ("512x512", 512), ("512x512@2x", 1024)] { savePNG(AppIcon.draw(px), "\(arguments[1])/icon_\(name).png") }
 case "templates":
     for t in ProjectTemplates.all { print(t.id, t.category, t.name, "\(t.aspect.rawValue)", t.summary, separator: "\t") }
 case "auto":

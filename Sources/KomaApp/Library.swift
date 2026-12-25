@@ -1,0 +1,359 @@
+import AVFoundation
+import KomaCore
+import KomaRender
+import PhotosUI
+import SwiftUI
+
+/// 曲や効果音の試し聞き
+@MainActor @Observable final class SoundPlayer {
+    static let shared = SoundPlayer()
+    private(set) var playing: String?
+    private(set) var preparing: String?
+    var isPlaying: Bool { playing != nil || preparing != nil }
+    @ObservationIgnored private var player: AVAudioPlayer?
+    @ObservationIgnored private var task: Task<Void, Never>?
+
+    func play(_ s: MusicStyle) { toggle("music/\(s.id)", path: BuiltInAudio.music(s, duration: 24).path) }
+    func play(effect id: String) { toggle("sfx/\(id)", path: "builtin:sfx/\(id)") }
+    private func toggle(_ key: String, path: String) {
+        if playing == key || preparing == key { return stop() }
+        stop(); preparing = key
+        task = Task {
+            let url = await Task.detached(priority: .userInitiated) { try? BuiltInAudio.file(path) }.value
+            guard !Task.isCancelled else { return }
+            preparing = nil
+            guard let url, let p = try? AVAudioPlayer(contentsOf: url) else { return }
+            player = p; playing = key; p.volume = 0.9; p.play()
+            try? await Task.sleep(for: .seconds(p.duration))
+            if !Task.isCancelled, playing == key { stop() }
+        }
+    }
+    func stop() { task?.cancel(); task = nil; player?.stop(); player = nil; playing = nil; preparing = nil }
+}
+
+struct MediaThumb: View {
+    let item: MediaItem
+    var time: Double?
+    @State private var image: CGImage?
+    var body: some View {
+        Ink.canvas.overlay {
+            if let image { Image(decorative: image, scale: 2).resizable().aspectRatio(contentMode: .fill) }
+            else if item.kind == .audio { Image(systemName: "waveform").foregroundStyle(Color(hex: 0x7CC08A)) }
+        }.clipped()
+        .task(id: "\(item.path)\(time ?? -1)") { image = await Thumbnails.shared.image(item, at: time ?? item.highlight ?? 0, pixels: 320) }
+    }
+}
+
+struct LibraryView: View {
+    @Environment(Editor.self) private var editor
+    var body: some View {
+        @Bindable var editor = editor
+        HStack(spacing: 0) {
+            VStack(spacing: 2) {
+                ForEach(LibraryTab.allCases) { t in
+                    Button { editor.tab = t } label: {
+                        VStack(spacing: 3) { Image(systemName: t.symbol).font(.system(size: 15)).frame(height: 18); Text(t.label).font(.system(size: 9.5)) }
+                            .foregroundStyle(editor.tab == t ? Ink.mark : Ink.dim).frame(width: 58, height: 46).background(editor.tab == t ? Ink.raised : .clear, in: RoundedRectangle(cornerRadius: 6)).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel(t.label).accessibilityAddTraits(editor.tab == t ? .isSelected : [])
+                }
+                Spacer()
+            }.padding(.top, 8).frame(width: 66).background(Ink.panel)
+            Rectangle().fill(Ink.canvas).frame(width: 1)
+            Group {
+                switch editor.tab {
+                case .media: MediaShelf()
+                case .templates: TemplateShelf()
+                case .titles: TitleShelf()
+                case .transitions: TransitionShelf()
+                case .filters: FilterShelf()
+                case .effects: EffectShelf()
+                case .overlays: OverlayShelf()
+                case .audio: AudioShelf()
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).background(Ink.panel)
+        }
+    }
+}
+
+/// 分類の見出しと2列の見本
+struct Shelf<Item: Identifiable, Tile: View>: View {
+    let groups: [(String, [Item])]
+    var columns = 2
+    @ViewBuilder let tile: (Item) -> Tile
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 10) {
+            ForEach(groups, id: \.0) { g in
+                Text(g.0).font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.dim).padding(.top, 6)
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: columns), spacing: 10) { ForEach(g.1) { tile($0) } }
+            }
+        }.padding(.horizontal, 12).padding(.bottom, 16)
+    }
+}
+
+struct SearchField: View {
+    @Binding var text: String
+    var prompt = "名前で絞り込む"
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Ink.faint)
+            TextField(prompt, text: $text).textFieldStyle(.plain).font(.system(size: 12))
+            if !text.isEmpty { Button { text = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Ink.faint) }.buttonStyle(.plain).accessibilityLabel("検索を消す") }
+        }.padding(.horizontal, 8).frame(height: 26).background(Ink.canvas, in: RoundedRectangle(cornerRadius: 5))
+    }
+}
+
+// MARK: 素材
+
+struct MediaShelf: View {
+    @Environment(Editor.self) private var editor
+    @State private var picked: Set<UUID> = []
+    @State private var photos: [PhotosPickerItem] = []
+    @State private var filter = "すべて"
+    @State private var isTargeted = false
+
+    private var items: [MediaItem] {
+        editor.project.media.filter { !BuiltInAudio.isBuiltIn($0.path) }.filter { m in
+            switch filter {
+            case "写真": m.kind == .photo
+            case "動画": m.kind == .video
+            case "音": m.kind == .audio
+            case "お気に入り": m.isFavorite
+            case "未使用": !used.contains(m.id)
+            default: true
+            }
+        }
+    }
+    private var used: Set<UUID> { Set(editor.project.tracks.flatMap(\.clips).compactMap(\.mediaID)) }
+
+    var body: some View {
+        let used = used
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Button { editor.pickFiles { editor.importMedia($0) } } label: { Label("読み込む", systemImage: "plus") }.buttonStyle(MarkButton())
+                PhotosPicker(selection: $photos, matching: .any(of: [.images, .videos]), preferredItemEncoding: .current) { Text("写真アプリ") }.buttonStyle(QuietButton())
+                Spacer()
+            }
+            Chips(options: ["すべて", "写真", "動画", "音", "お気に入り", "未使用"].map { ($0, $0) }, selected: filter) { filter = $0 }
+            if editor.analyzing > 0 { Text("写りを調べています（残り \(editor.analyzing)）").font(.system(size: 11)).foregroundStyle(Ink.faint) }
+            if items.isEmpty {
+                Text(editor.project.media.isEmpty ? "写真・動画・音楽をここに落としてください。フォルダーごとでも入ります。" : "あてはまる素材はありません。").font(.system(size: 12)).foregroundStyle(Ink.dim).padding(.top, 12).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) { ForEach(items) { cell($0, isUsed: used.contains($0.id)) } }.padding(.bottom, 12)
+                }
+                HStack(spacing: 6) {
+                    Button(picked.isEmpty ? "すべて並べる" : "\(picked.count) 個を並べる") { editor.addToTimeline(chosen); picked = [] }.buttonStyle(QuietButton(wide: true))
+                }
+            }
+        }
+        .padding(12).frame(maxHeight: .infinity, alignment: .top)
+        .dropDestination(for: URL.self) { u, _ in editor.importMedia(u); return true } isTargeted: { isTargeted = $0 }
+        .overlay { if isTargeted { RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.mark, style: StrokeStyle(lineWidth: 2, dash: [6, 5])).padding(4).allowsHitTesting(false) } }
+        .onChange(of: photos) {
+            guard !photos.isEmpty else { return }
+            let list = photos; photos = []
+            Task {
+                var urls: [URL] = []
+                for (i, p) in list.enumerated() {
+                    editor.busy = ("写真アプリから取り込んでいます（\(i + 1) / \(list.count)）", Double(i) / Double(list.count))
+                    if let f = try? await p.loadTransferable(type: PickedFile.self) { urls.append(f.url) }
+                }
+                editor.busy = nil
+                if urls.count < list.count { editor.toast = "\(list.count - urls.count) 件は取り込めませんでした" }
+                if !urls.isEmpty { editor.importMedia(urls) }
+            }
+        }
+    }
+    private var chosen: [MediaItem] { picked.isEmpty ? items : items.filter { picked.contains($0.id) } }
+
+    private func cell(_ m: MediaItem, isUsed: Bool) -> some View {
+        MediaThumb(item: m).aspectRatio(1, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 3))
+            .overlay(alignment: .bottomLeading) {
+                HStack(spacing: 3) {
+                    if m.kind != .photo { Text(Timecode.short(seconds: m.duration)).font(.system(size: 9, weight: .semibold).monospacedDigit()).padding(.horizontal, 3).background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 2)) }
+                    if m.isFavorite { Image(systemName: "heart.fill").font(.system(size: 9)).foregroundStyle(Ink.mark) }
+                }.padding(3)
+            }
+            .overlay(alignment: .topTrailing) {
+                if m.isMissing { Image(systemName: "questionmark.circle.fill").foregroundStyle(Ink.warn).padding(3).help("ファイルが見つかりません") }
+                else if isUsed { Image(systemName: "checkmark.circle.fill").font(.system(size: 11)).foregroundStyle(.white, .black.opacity(0.55)).padding(3).help("タイムラインで使っています") }
+            }
+            .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(picked.contains(m.id) ? Ink.mark : .clear, lineWidth: 2.5))
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { editor.addToTimeline([m], at: m.kind == .audio ? nil : editor.playhead); picked = [] }
+            .simultaneousGesture(TapGesture().onEnded {
+                if NSEvent.modifierFlags.contains(.command) { if picked.contains(m.id) { picked.remove(m.id) } else { picked.insert(m.id) } }
+                else if NSEvent.modifierFlags.contains(.shift), let a = items.firstIndex(where: { picked.contains($0.id) }), let b = items.firstIndex(where: { $0.id == m.id }) { picked.formUnion(items[min(a, b)...max(a, b)].map(\.id)) }
+                else { picked = [m.id] }
+            })
+            .onDrag { NSItemProvider(object: Part.media(picked.contains(m.id) ? chosen.map(\.id) : [m.id]).token as NSString) }
+            .help(m.name)
+            .contextMenu {
+                Button("再生位置に入れる") { editor.addToTimeline([m], at: editor.playhead) }
+                Button("最後に入れる") { editor.addToTimeline([m]) }
+                if let c = editor.single, c.mediaID != nil || c.isPlaceholder { Button("選択中のクリップと差し替える") { editor.edit("差し替え") { $0.replaceMedia(c.id, with: m) } } }
+                Divider()
+                Button(m.isFavorite ? "お気に入りから外す" : "お気に入り") { editor.edit("お気に入り") { p in if let i = p.media.firstIndex(where: { $0.id == m.id }) { p.media[i].isFavorite.toggle() } } }
+                Button("Finder で表示") { NSWorkspace.shared.activateFileViewerSelecting([m.url]) }
+                Divider()
+                Button("素材から外す", role: .destructive) { editor.removeMedia(picked.contains(m.id) ? picked : [m.id]); picked = [] }
+            }
+            .accessibilityLabel(m.name)
+    }
+}
+
+// MARK: 部品
+
+struct TemplateShelf: View {
+    @Environment(Editor.self) private var editor
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("選ぶと、いまの素材で作り直せます。").font(.system(size: 12)).foregroundStyle(Ink.dim)
+                ForEach(ProjectTemplates.categories, id: \.self) { c in
+                    Text(c).font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.dim).padding(.top, 6)
+                    TemplateGrid(templates: ProjectTemplates.all.filter { $0.category == c }, width: 116) { t in WizardDraft.shared.items = []; editor.sheet = .wizard(t.id) }
+                }
+            }.padding(12)
+        }
+    }
+}
+
+struct TitleShelf: View {
+    @State private var query = ""
+    private var groups: [(String, [TitlePreset])] {
+        var order: [String] = [], map: [String: [TitlePreset]] = [:]
+        for t in TitlePresets.all where query.isEmpty || t.label.contains(query) || t.category.contains(query) { if map[t.category] == nil { order.append(t.category) }; map[t.category, default: []].append(t) }
+        return order.map { ($0, map[$0]!) }
+    }
+    var body: some View {
+        VStack(spacing: 6) {
+            SearchField(text: $query).padding(.horizontal, 12).padding(.top, 12)
+            ScrollView {
+                Shelf(groups: groups) { t in
+                    PartTile(part: .title(t.id), label: t.label) { LiveTile(key: "title/\(t.id)", still: t.seconds * 0.7, length: t.seconds) { PreviewRenderer.title(t.spec, time: $0, duration: t.seconds, size: CGSize(width: 224, height: 126)) } }
+                }
+            }
+        }
+    }
+}
+
+struct TransitionShelf: View {
+    @Environment(Editor.self) private var editor
+    @State private var query = ""
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SearchField(text: $query).padding(.horizontal, 12).padding(.top, 12)
+            Text("クリックで再生位置に近い切れ目に入ります。").font(.system(size: 11)).foregroundStyle(Ink.faint).padding(.horizontal, 12)
+            ScrollView {
+                Shelf(groups: Catalog.grouped(Catalog.transitions.filter { query.isEmpty || $0.label.contains(query) || $0.category.contains(query) }).map { ($0.category, $0.entries) }) { t in
+                    PartTile(part: .transition(t.id), label: t.label, isOn: editor.pickedTransition.flatMap { editor.project.clip($0)?.transition?.type } == t.id) {
+                        LiveTile(key: "tr/\(t.id)", still: 0.75, length: 1.6, fps: 20) { PreviewRenderer.transition(t.id, progress: (($0 - 0.3) / 1).clamped(to: 0...1), size: CGSize(width: 224, height: 126), from: 3, to: 7) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct FilterShelf: View {
+    @Environment(Editor.self) private var editor
+    private var groups: [(String, [FilterPreset])] {
+        var order: [String] = [], map: [String: [FilterPreset]] = [:]
+        for f in Filters.all { if map[f.category] == nil { order.append(f.category) }; map[f.category, default: []].append(f) }
+        return order.map { ($0, map[$0]!) }
+    }
+    /// 選んでいるクリップの絵で見本を出す
+    private var sample: MediaItem? { (editor.single ?? editor.project.mainTrack?.clip(at: editor.playhead)).flatMap { editor.project.mediaItem(for: $0) }.flatMap { $0.kind == .photo ? $0 : nil } }
+    var body: some View {
+        let m = sample, current = editor.selectedClips.first?.filterID
+        ScrollView {
+            HStack {
+                Button("フィルターなし") { editor.applyFilter(nil, to: editor.selection) }.buttonStyle(QuietButton()).disabled(editor.selection.isEmpty)
+                Button("LUT を読み込む") { pickLUT() }.buttonStyle(QuietButton()).disabled(editor.selection.isEmpty)
+                Spacer()
+            }.padding(12)
+            Shelf(groups: groups) { f in
+                PartTile(part: .filter(f.id), label: f.label, isOn: current == f.id) {
+                    LiveTile(key: "filter/\(f.id)/\(m?.path ?? "")", still: 0, length: 0.1, fps: 4) { _ in
+                        let s = CGSize(width: 224, height: 126)
+                        return PreviewRenderer.filter(f.id, size: s, base: m.flatMap { ImageStore.shared.image($0.path, maxPixel: 256) }.map { i in
+                            let k = max(s.width / i.extent.width, s.height / i.extent.height)
+                            return i.transformed(by: CGAffineTransform(scaleX: k, y: k)).transformed(by: CGAffineTransform(translationX: (s.width - i.extent.width * k) / 2, y: (s.height - i.extent.height * k) / 2)).cropped(to: CGRect(origin: .zero, size: s))
+                        })
+                    }
+                }
+            }
+        }
+    }
+    private func pickLUT() {
+        let p = NSOpenPanel(); p.allowedContentTypes = [.init(filenameExtension: "cube") ?? .data]; p.message = "色の変換表（.cube）を選びます"
+        guard let u = p.ask() else { return }
+        guard LUTStore.shared.table(u.path) != nil else { editor.toast = "この LUT は読み込めません。3D 形式の .cube を選んでください"; return }
+        editor.change("LUT", merging: false) { $0.lutPath = u.path; $0.lutAmount = 1 }
+    }
+}
+
+struct EffectShelf: View {
+    @Environment(Editor.self) private var editor
+    var body: some View {
+        ScrollView {
+            HStack { Button("調整レイヤーを置く") { editor.add(.adjustment) }.buttonStyle(QuietButton()).help("下にあるクリップすべてに、まとめて色やエフェクトをかけるクリップです"); Spacer() }.padding(12)
+            Shelf(groups: Catalog.grouped(Catalog.effects).map { ($0.category, $0.entries) }) { e in
+                PartTile(part: .effect(e.id), label: e.label, isOn: editor.selectedClips.first?.effects.contains { $0.type == e.id } ?? false) {
+                    LiveTile(key: "fx/\(e.id)", still: 1.07, length: 2) { PreviewRenderer.effect(e.id, time: $0, size: CGSize(width: 224, height: 126)) }
+                }
+            }
+        }
+    }
+}
+
+struct OverlayShelf: View {
+    struct Back: Identifiable { let id: String; let label: String; let spec: BackgroundSpec }
+    private static func back(_ name: String, _ style: BackgroundSpec.Style, _ a: String, _ b: String, _ angle: Double = 90) -> Back { Back(id: name, label: name, spec: BackgroundSpec(style, RGBA(hex: a), RGBA(hex: b), angle: angle)) }
+    static let backs: [Back] = [
+        back("黒", .solid, "#000000", "#000000"), back("白", .solid, "#FFFFFF", "#FFFFFF"), back("朝焼け", .linear, "#FFB199", "#5B6CFF"), back("夜空", .linear, "#0B1026", "#3B3B98"),
+        back("ソーダ", .linear, "#A1FFCE", "#4CC3FF", 45), back("いちご", .radial, "#FFE3EC", "#FF7FAE"), back("ゆらぐ夕暮れ", .mesh, "#FF7A59", "#6C5CE7"), back("ゆらぐ海", .mesh, "#1CD8D2", "#0F4C81"),
+        back("ストライプ", .stripes, "#FFD84D", "#FFC22E", 45), back("水玉", .dots, "#FFE27A", "#FFC22E"), back("和紙", .paper, "#F2EADA", "#D9CDB4"), back("方眼", .grid, "#FBFAF5", "#C9D7E8"),
+        back("放射", .rays, "#FF5D52", "#FF8A5C"), back("ざらつき", .noise, "#1B1C1E", "#34363B"),
+    ]
+    var body: some View {
+        ScrollView {
+            Shelf(groups: Catalog.grouped(Catalog.overlays).map { ($0.category, $0.entries) }) { o in
+                PartTile(part: .overlay(o.id), label: o.label) { LiveTile(key: "ov/\(o.id)", still: 2.4, length: 4) { PreviewRenderer.overlay(o.id, time: $0, size: CGSize(width: 224, height: 126)) } }
+            }.padding(.top, 6)
+            Shelf(groups: [("背景", Self.backs)], columns: 3) { b in
+                PartTile(part: .background(b.spec), label: b.label) { LiveTile(key: "bg/\(b.id)", size: CGSize(width: 160, height: 90), still: 1, length: 4) { FrameRenderer.shared.background(b.spec, size: CGSize(width: 160, height: 90), time: $0) } }
+            }
+        }
+    }
+}
+
+struct AudioShelf: View {
+    @Environment(Editor.self) private var editor
+    @State private var player = SoundPlayer.shared
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("BGM").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.dim)
+                Text("映像の長さに合わせて作られ、最後まできれいに終わります。権利を気にせず使えます。").font(.system(size: 11)).foregroundStyle(Ink.faint).fixedSize(horizontal: false, vertical: true).padding(.bottom, 4)
+                ForEach(Music.styles) { s in row("music/\(s.id)", s.name, "\(s.mood)、\(Int(s.bpm)) BPM", .music(s.id)) { player.play(s) } }
+                ForEach(Catalog.grouped(SoundEffects.all), id: \.category) { g in
+                    Text("効果音 \(g.category)").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.dim).padding(.top, 12)
+                    ForEach(g.entries) { e in row("sfx/\(e.id)", e.label, "\(String(format: "%.1f", e.value)) 秒", .sound(e.id)) { player.play(effect: e.id) } }
+                }
+            }.padding(12)
+        }.onDisappear { player.stop() }
+    }
+    private func row(_ key: String, _ name: String, _ note: String, _ part: Part, play: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Button(action: play) {
+                ZStack { Circle().fill(Ink.raised); if player.preparing == key { ProgressView().controlSize(.mini) } else { Image(systemName: player.playing == key ? "stop.fill" : "play.fill").font(.system(size: 9)).foregroundStyle(player.playing == key ? Ink.mark : Ink.text) } }.frame(width: 24, height: 24)
+            }.buttonStyle(.plain).accessibilityLabel("\(name)を試し聞き")
+            VStack(alignment: .leading, spacing: 1) { Text(name).font(.system(size: 12)); Text(note).font(.system(size: 10)).foregroundStyle(Ink.faint) }
+            Spacer()
+            IconButton(symbol: "plus", name: "\(name)を追加", size: 11) { player.stop(); editor.add(part) }
+        }.padding(.vertical, 3).contentShape(Rectangle()).onDrag { NSItemProvider(object: part.token as NSString) }
+    }
+}

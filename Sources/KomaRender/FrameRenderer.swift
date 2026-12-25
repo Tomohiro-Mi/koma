@@ -231,11 +231,12 @@ public final class FrameRenderer: @unchecked Sendable {
             if clip.fit == .blurFill {
                 // 小さく縮めてからぼかし、軽く済ませる
                 let small = fillScale * 0.12
-                let bw = e.width * small, bh = e.height * small
-                let blurred = image.transformed(by: CGAffineTransform(scaleX: small, y: small), highQualityDownsample: true).clampedToExtent()
+                // 縮めてから端を延ばすと、半透明になった端の画素が広がって片側だけ暗くなる。先に延ばしておく
+                let bw = max(2, (e.width * small).rounded()), bh = max(2, (e.height * small).rounded())
+                let blurred = image.clampedToExtent().transformed(by: CGAffineTransform(scaleX: bw / e.width, y: bh / e.height), highQualityDownsample: true)
                     .applyingGaussianBlur(sigma: 0.035 * min(cell.width, cell.height) * 0.12 * 8.3).cropped(to: CGRect(x: 0, y: 0, width: bw, height: bh))
                     .applyingFilter("CIColorControls", parameters: ["inputBrightness": -0.08, "inputSaturation": 1.1])
-                let up = 1 / 0.12
+                let up = max(1 / 0.12, cell.width / bw, cell.height / bh) + 0.02
                 let back = blurred.transformed(by: CGAffineTransform(translationX: cell.midX - bw * up / 2, y: cell.midY - bh * up / 2).scaledBy(x: up, y: up)).cropped(to: cell)
                 placed = placed.composited(over: back)
             } else { frame = inner }
@@ -349,7 +350,7 @@ public final class FrameRenderer: @unchecked Sendable {
         guard !e.isInfinite else { return image }
         // 縮めた明部をぼかしてスクリーンで重ねる
         let s = 0.25
-        let glow = image.transformed(by: CGAffineTransform(scaleX: s, y: s)).clampedToExtent()
+        let glow = image.clampedToExtent().transformed(by: CGAffineTransform(scaleX: s, y: s))
             .applyingFilter("CIColorControls", parameters: ["inputBrightness": -0.28, "inputContrast": 1.25])
             .applyingGaussianBlur(sigma: radius * s * 1.6).transformed(by: CGAffineTransform(scaleX: 1 / s, y: 1 / s)).cropped(to: e)
         return fade(glow, min(1, amount)).applyingFilter("CIScreenBlendMode", parameters: ["inputBackgroundImage": image]).cropped(to: e)

@@ -1,0 +1,562 @@
+import AppKit
+import KomaCore
+import KomaRender
+import Observation
+import SwiftUI
+
+/// 編集中のプロジェクトと、その操作
+@MainActor @Observable final class Editor {
+    private(set) var project = Project(name: "")
+    /// 編集のたびに増える番号。表示側が、変わったかどうかを軽く知るために使う。
+    private(set) var revision = 0
+    private(set) var url: URL?
+    var isOpen = false
+    var selection: Set<UUID> = [] { didSet { if !selection.isEmpty { pickedTransition = nil } } }
+    /// 選んでいる切り替え（後ろ側のクリップの id）
+    var pickedTransition: UUID?
+    var isSnapping = true
+    /// 増えるたびに、右側の文字欄へ入力を移す
+    var focusText = 0
+    var tab: LibraryTab = .media
+    var sheet: Sheet?
+    var toast: String?
+    /// 時間のかかる処理の名前と進み具合
+    var busy: (text: String, progress: Double?)?
+    let playback = Playback()
+    private(set) var recents: [Recent] = []
+    /// 直近に使ったテンプレート（同じ素材で作り直すとき用）
+    @ObservationIgnored var lastBuild: (template: ProjectTemplate, options: TemplateOptions, items: [MediaItem])?
+
+    enum Sheet: Identifiable { case export, wizard(String?), missing; var id: String { switch self { case .export: "export"; case .wizard: "wizard"; case .missing: "missing" } } }
+    struct Recent: Identifiable, Equatable { let url: URL; let name: String; let date: Date; var id: String { url.path } }
+
+    // MARK: 取り消し
+
+    private struct Step { let name: String; let project: Project; let selection: Set<UUID> }
+    private var undoStack: [Step] = []
+    private var redoStack: [Step] = []
+    @ObservationIgnored private var lastEdit: (name: String, at: Date)?
+    var undoName: String? { undoStack.last?.name }
+    var redoName: String? { redoStack.last?.name }
+
+    /// すべての変更はここを通る。merging が同じ操作は、続けて行うあいだ1回分にまとめる。
+    func edit(_ name: String, merging: Bool = false, _ body: (inout Project) -> Void) {
+        var next = project
+        body(&next)
+        guard next != project else { return }
+        let now = Date()
+        if !(merging && lastEdit?.name == name && now.timeIntervalSince(lastEdit!.at) < 0.9) {
+            undoStack.append(Step(name: name, project: project, selection: selection))
+            if undoStack.count > 200 { undoStack.removeFirst() }
+        }
+        lastEdit = (name, now); redoStack.removeAll()
+        project = next; revision += 1
+        changed()
+    }
+    func undo() { guard let s = undoStack.popLast() else { return }; redoStack.append(Step(name: s.name, project: project, selection: selection)); restore(s) }
+    func redo() { guard let s = redoStack.popLast() else { return }; undoStack.append(Step(name: s.name, project: project, selection: selection)); restore(s) }
+    private func restore(_ s: Step) { lastEdit = nil; project = s.project; revision += 1; selection = s.selection; pickedTransition = nil; changed() }
+
+    private func changed() {
+        let ids = Set(project.tracks.flatMap(\.clips).map(\.id))
+        if !selection.isSubset(of: ids) { selection.formIntersection(ids) }
+        if let t = pickedTransition, project.clip(t)?.transition == nil { pickedTransition = nil }
+        playback.show(project)
+        scheduleSave()
+    }
+
+    // MARK: 開く・保存
+
+    static let folder: URL = {
+        var u = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask)[0].appendingPathComponent("Koma", isDirectory: true)
+        #if DEBUG
+        if let p = ProcessInfo.processInfo.environment["KOMA_FOLDER"] { u = URL(fileURLWithPath: p, isDirectory: true) }
+        #endif
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u
+    }()
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    private(set) var hasUnsaved = false
+
+    func open(_ p: Project, url: URL? = nil) {
+        saveNow()
+        project = p; self.url = url ?? Self.free(p.name)
+        undoStack = []; redoStack = []; lastEdit = nil; selection = []; pickedTransition = nil; isOpen = true; tab = .media
+        revision += 1
+        playback.seek(0); playback.show(p)
+        if url == nil { hasUnsaved = true; saveNow() }
+        if project.media.contains(where: \.isMissing) { sheet = .missing }
+        analyzeNew(project.media)
+    }
+
+    func open(file: URL) {
+        do { open(try ProjectFile.load(file), url: file) } catch { toast = "「\(file.lastPathComponent)」を開けませんでした。\(error.localizedDescription)"; refreshRecents() }
+    }
+
+    func closeProject() { saveNow(); playback.close(); isOpen = false; selection = []; refreshRecents() }
+
+    /// 同じ名前のファイルがあれば番号を付ける（既存のものは上書きしない）
+    static func free(_ name: String) -> URL {
+        let clean = name.components(separatedBy: CharacterSet(charactersIn: "/:\\\n")).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        let base = clean.isEmpty ? "名称未設定" : clean
+        var u = folder.appendingPathComponent(base + ".koma"), n = 2
+        while FileManager.default.fileExists(atPath: u.path) { u = folder.appendingPathComponent("\(base) \(n).koma"); n += 1 }
+        return u
+    }
+
+    private func scheduleSave() {
+        hasUnsaved = true; saveTask?.cancel()
+        saveTask = Task { [weak self] in try? await Task.sleep(for: .seconds(1.5)); if !Task.isCancelled { self?.saveNow() } }
+    }
+    func saveNow() {
+        saveTask?.cancel()
+        guard isOpen, hasUnsaved, let url else { return }
+        do { try ProjectFile.save(project, to: url); hasUnsaved = false; Self.remember(url) } catch { toast = "保存できませんでした。\(error.localizedDescription)" }
+    }
+    func saveCopy() {
+        let panel = NSSavePanel(); panel.nameFieldStringValue = project.name + ".koma"; panel.directoryURL = Self.folder
+        guard let u = panel.ask() else { return }
+        do { try ProjectFile.save(project, to: u); toast = "「\(u.lastPathComponent)」に書き出しました" } catch { toast = "保存できませんでした。\(error.localizedDescription)" }
+    }
+    func rename(_ name: String) { let n = name.trimmingCharacters(in: .whitespacesAndNewlines); if !n.isEmpty { edit("名前の変更") { $0.name = n } } }
+
+    private static func remember(_ u: URL) {
+        var list = UserDefaults.standard.stringArray(forKey: "recents") ?? []
+        list.removeAll { $0 == u.path }; list.insert(u.path, at: 0)
+        UserDefaults.standard.set(Array(list.prefix(40)), forKey: "recents")
+    }
+    func refreshRecents() {
+        let inFolder = ((try? FileManager.default.contentsOfDirectory(at: Self.folder, includingPropertiesForKeys: nil)) ?? []).filter { $0.pathExtension == "koma" }
+        var seen: Set<String> = []
+        recents = (inFolder + (UserDefaults.standard.stringArray(forKey: "recents") ?? []).map { URL(fileURLWithPath: $0) }).compactMap { u in
+            guard seen.insert(u.standardizedFileURL.path).inserted, let d = (try? FileManager.default.attributesOfItem(atPath: u.path))?[.modificationDate] as? Date else { return nil }
+            return Recent(url: u, name: u.deletingPathExtension().lastPathComponent, date: d)
+        }.sorted { $0.date > $1.date }
+    }
+    func trash(_ r: Recent) { do { try FileManager.default.trashItem(at: r.url, resultingItemURL: nil) } catch { toast = "ゴミ箱に入れられませんでした。\(error.localizedDescription)" }; refreshRecents() }
+
+    // MARK: 素材
+
+    func pickFiles(_ done: @escaping @MainActor ([URL]) -> Void) {
+        let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseDirectories = true; panel.canChooseFiles = true
+        panel.allowedContentTypes = MediaImporter.types; panel.prompt = "読み込む"; panel.message = "写真・動画・音楽を選びます。フォルダーごと選ぶこともできます。"
+        let urls = panel.askAll(); if !urls.isEmpty { done(urls) }
+    }
+
+    /// 読み込んで素材に加える。すでにあるファイルは同じものを使う。
+    func importMedia(_ urls: [URL], then: (@MainActor ([MediaItem]) -> Void)? = nil) {
+        Task {
+            busy = ("素材を読み込んでいます", 0)
+            let r = await MediaImporter.load(urls) { n, total in Task { @MainActor in self.busy = ("素材を読み込んでいます（\(n) / \(total)）", Double(n) / Double(max(1, total))) } }
+            try? await Task.sleep(for: .milliseconds(50))
+            busy = nil
+            let known = Dictionary(project.media.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+            let fresh = r.items.filter { known[$0.path] == nil }
+            if !fresh.isEmpty { edit("素材の読み込み") { $0.media += fresh } }
+            if !r.failed.isEmpty { toast = "読み込めなかったファイルが \(r.failed.count) 件あります（\(r.failed.prefix(3).joined(separator: "、"))）" } else if r.items.isEmpty { toast = "読み込める写真・動画・音楽がありませんでした" }
+            then?(r.items.map { known[$0.path] ?? $0 })
+            analyzeNew(fresh)
+        }
+    }
+
+    private(set) var analyzing = 0
+    /// 写りや拍を裏で調べる。取り消しの対象にはしない。
+    func analyzeNew(_ items: [MediaItem]) {
+        let targets = items.filter { !$0.isMissing && ($0.kind == .audio ? $0.beatMap == nil && !BuiltInAudio.isBuiltIn($0.path) : $0.score == nil) }
+        guard !targets.isEmpty else { return }
+        analyzing += targets.count
+        Task {
+            await Analyzer.analyze(targets) { m in Task { @MainActor in self.learned(m) } }
+        }
+    }
+    private func learned(_ m: MediaItem) {
+        analyzing = max(0, analyzing - 1)
+        guard let i = project.media.firstIndex(where: { $0.id == m.id }) else { return }
+        project.media[i].score = m.score; project.media[i].isUtility = m.isUtility; project.media[i].highlight = m.highlight
+        project.media[i].focusX = m.focusX; project.media[i].focusY = m.focusY
+        if project.media[i].beatMap == nil { project.media[i].beatMap = m.beatMap }
+        hasUnsaved = true; revision += 1
+    }
+
+    func removeMedia(_ ids: Set<UUID>) {
+        edit("素材の削除") { p in
+            let used = Set(p.tracks.flatMap(\.clips).filter { $0.mediaID.map(ids.contains) ?? false }.map(\.id))
+            p.delete(used); p.media.removeAll { ids.contains($0.id) }
+        }
+    }
+
+    /// 移動した素材を、選んだフォルダーの中から同じ名前で探してつなぎ直す
+    func relink(in folder: URL) {
+        let files = Dictionary(MediaImporter.expand([folder]).map { ($0.lastPathComponent, $0) }, uniquingKeysWith: { a, _ in a })
+        var fixed = 0
+        edit("素材のつなぎ直し") { p in
+            for i in p.media.indices where p.media[i].isMissing { if let u = files[p.media[i].url.lastPathComponent] { p.media[i].path = u.path; fixed += 1 } }
+        }
+        toast = fixed > 0 ? "\(fixed) 件をつなぎ直しました" : "同じ名前のファイルは見つかりませんでした"
+    }
+
+    // MARK: 追加
+
+    var playhead: Int { playback.frame }
+    func frames(_ s: Double) -> Int { max(1, project.frames(s)) }
+
+    /// 素材をクリップにする。写真は 3 秒、長い動画は見どころを中心に取る。
+    func clip(for m: MediaItem, at start: Int) -> Clip {
+        var c = Clip(content: .media(m.id), start: start, duration: frames(m.kind == .photo ? 3 : m.duration), name: m.name)
+        c.focusX = m.focusX ?? 0.5; c.focusY = m.focusY ?? 0.5
+        if m.kind == .photo { c.motion = [.zoomIn, .zoomOut, .panLeft, .panRight][abs(m.id.hashValue) % 4]; c.motionAmount = 0.35 }
+        let canvas = project.settings.aspect, a = m.aspect
+        if m.kind != .audio, a / canvas < 0.62 || a / canvas > 1.75 { c.fit = .blurFill }
+        if m.kind == .audio { c.audio.role = BuiltInAudio.isBuiltIn(m.path) && m.path.contains("sfx") ? .effect : (m.duration > 20 ? .music : .effect) }
+        return c
+    }
+
+    func addToTimeline(_ items: [MediaItem], at frame: Int? = nil, track: Int? = nil) {
+        guard !items.isEmpty else { return }
+        var made: Set<UUID> = []
+        edit("素材の追加") { p in
+            for m in items where !p.media.contains(where: { $0.id == m.id }) { p.media.append(m) }
+            let visual = items.filter { $0.kind != .audio }.map { clip(for: $0, at: frame ?? (p.mainTrack?.clips.last?.end ?? 0)) }
+            let audio = items.filter { $0.kind == .audio }
+            if !visual.isEmpty {
+                if track == nil || track == p.mainIndex { p.insertInMain(visual, at: frame ?? (p.mainTrack?.clips.last?.end ?? 0)) }
+                else { var at = frame ?? 0; for var c in visual { c.start = at; p.place(c, onTrack: track); at += c.duration } }
+                made.formUnion(visual.map(\.id))
+            }
+            var at = frame ?? (audio.first.map { $0.duration > 20 } == true ? 0 : playhead)
+            for m in audio { var c = clip(for: m, at: at); c.start = at; let t = track.flatMap { p.tracks.indices.contains($0) && p.tracks[$0].kind == .audio ? $0 : nil }; made.insert(p.place(c, onTrack: t ?? p.freeTrack(.audio, for: c.range))); at += c.duration }
+        }
+        selection = made
+    }
+
+    func add(_ part: Part, at frame: Int? = nil, track: Int? = nil) {
+        let at = frame ?? playhead
+        switch part {
+        case .title(let id):
+            guard let t = TitlePresets.preset(id) else { return }
+            put(Clip(content: .title(t.spec), start: at, duration: frames(t.seconds), name: t.label), "題字の追加", track)
+        case .overlay(let id):
+            guard let e = Catalog.overlay(id) else { return }
+            put(Clip(content: .overlay(OverlaySpec(id, amount: e.value)), start: at, duration: selectedSpan?.count ?? frames(5), name: e.label), "飾りの追加", track, start: frame == nil ? selectedSpan?.lowerBound : nil)
+        case .background(let b): put(Clip(content: .background(b), start: at, duration: frames(3), name: b.style.label), "背景の追加", track ?? project.mainIndex)
+        case .adjustment: put(Clip(content: .adjustment, start: at, duration: selectedSpan?.count ?? frames(5), name: "調整レイヤー"), "調整レイヤーの追加", track, start: frame == nil ? selectedSpan?.lowerBound : nil)
+        case .filter(let id): applyFilter(id, to: target(frame, track))
+        case .effect(let id): applyEffect(id, to: target(frame, track))
+        case .transition(let id): applyTransition(id, near: frame, track: track)
+        case .sound(let id):
+            guard let m = BuiltInAudio.effect(id) else { return }
+            let item = project.media.first { $0.path == m.path } ?? m
+            addToTimeline([item], at: at, track: track)
+        case .music(let id): addMusic(id)
+        case .media(let ids): addToTimeline(ids.compactMap { project.media($0) }, at: frame, track: track)
+        }
+    }
+    private func put(_ c: Clip, _ name: String, _ track: Int?, start: Int? = nil) {
+        var c = c; if let start { c.start = start }
+        edit(name) { $0.place(c, onTrack: track) }
+        selection = [c.id]
+    }
+    private var selectedSpan: Range<Int>? {
+        let c = selectedClips.filter { !$0.isTitle }
+        guard let a = c.map(\.start).min(), let b = c.map(\.end).max() else { return nil }
+        return a..<b
+    }
+    /// 落とした位置のクリップ、なければ選択中、なければ再生位置のメイン
+    private func target(_ frame: Int?, _ track: Int?) -> Set<UUID> {
+        if let frame, let track, project.tracks.indices.contains(track), let c = project.tracks[track].clip(at: frame) { return selection.contains(c.id) ? selection : [c.id] }
+        let v = selection.intersection(project.tracks.filter { $0.kind == .video }.flatMap(\.clips).map(\.id))
+        if !v.isEmpty { return v }
+        return (project.mainTrack?.clip(at: playhead)?.id).map { [$0] } ?? []
+    }
+
+    func applyFilter(_ id: String?, to ids: Set<UUID>) {
+        guard !ids.isEmpty else { toast = "フィルターをかけるクリップを選んでください"; return }
+        edit("フィルター") { $0.update(ids) { $0.filterID = id; if $0.filterAmount == 0 { $0.filterAmount = 1 } } }
+        selection = ids
+    }
+    func applyEffect(_ id: String, to ids: Set<UUID>) {
+        guard !ids.isEmpty else { toast = "エフェクトをかけるクリップを選んでください"; return }
+        let v = Catalog.effect(id)?.value ?? 0.5
+        edit("エフェクト") { $0.update(ids) { c in if !c.effects.contains(where: { $0.type == id }) { c.effects.append(EffectInstance(type: id, amount: v)) } } }
+        selection = ids
+    }
+    /// 選んだクリップの頭、なければ再生位置にいちばん近い切れ目に入れる
+    func applyTransition(_ id: String, near frame: Int? = nil, track: Int? = nil) {
+        let t = track.flatMap { project.tracks.indices.contains($0) && project.tracks[$0].kind == .video ? $0 : nil }
+        var ids: [UUID] = []
+        if let picked = pickedTransition { ids = [picked] }
+        else if frame == nil, !selection.isEmpty { ids = selection.filter { project.previousAdjacent($0) != nil }.map { $0 } }
+        if ids.isEmpty {
+            let lane = t ?? project.mainIndex ?? 0, at = frame ?? playhead
+            if let c = project.tracks[lane].clips.dropFirst().min(by: { abs($0.start - at) < abs($1.start - at) }) { ids = [c.id] }
+        }
+        guard !ids.isEmpty else { toast = "切り替えは、クリップが2つ以上並んでいる所に入れられます"; return }
+        let d = frames(Catalog.transition(id)?.value ?? 0.5)
+        edit("切り替え") { p in for i in ids { p.update(i) { $0.transition = TransitionSpec(type: id, duration: $0.transition?.duration ?? d) } } }
+        if ids.count == 1 { selection = []; pickedTransition = ids[0]; if let c = project.clip(ids[0]) { preview(around: c.start, d) } }
+    }
+    /// 変えた所を少し手前から見せる
+    func preview(around f: Int, _ d: Int) { if !playback.isPlaying { playback.seek(f) } }
+
+    func addMusic(_ id: String) {
+        guard let style = Music.style(id) else { return }
+        let seconds = max(12, project.seconds(max(project.mainTrack?.clips.last?.end ?? 0, project.fps * 12)))
+        let m = BuiltInAudio.music(style, duration: seconds)
+        edit("BGM の追加") { p in
+            // 内蔵 BGM はすでに敷いてあるものと入れ替える
+            let old = Set(p.audioTracks.flatMap(\.clips).filter { c in c.audio.role == .music && (p.mediaItem(for: c).map { BuiltInAudio.isBuiltIn($0.path) } ?? false) }.map(\.id))
+            p.delete(old)
+            p.media.append(m)
+            var c = Clip(content: .media(m.id), start: 0, duration: p.frames(m.duration), name: m.name); c.audio.role = .music; c.audio.volume = 0.8
+            p.place(c, onTrack: p.freeTrack(.audio, for: c.range))
+        }
+        toast = "BGM「\(style.name)」を映像の長さに合わせて作りました"
+    }
+
+    // MARK: 編集
+
+    /// 選んだクリップ。画面の各所から何度も呼ばれるので、編集か選択が変わるまで覚えておく。
+    var selectedClips: [Clip] { chosen.clips }
+    /// 選んだものがすべて音のトラックにあるか
+    var isAudioSelected: Bool { chosen.isAudio }
+    private var chosen: Chosen {
+        let key = (revision, selection)
+        if let c = chosenCache, c.revision == key.0, c.selection == key.1 { return c }
+        var clips: [Clip] = [], isAudio = true
+        if !key.1.isEmpty { for t in project.tracks { for c in t.clips where key.1.contains(c.id) { clips.append(c); if t.kind != .audio { isAudio = false } } } }
+        let made = Chosen(revision: key.0, selection: key.1, clips: clips.sorted { $0.start < $1.start }, isAudio: isAudio && !clips.isEmpty)
+        chosenCache = made
+        return made
+    }
+    private struct Chosen { let revision: Int; let selection: Set<UUID>; let clips: [Clip]; let isAudio: Bool }
+    @ObservationIgnored private var chosenCache: Chosen?
+    var single: Clip? { selection.count == 1 ? selectedClips.first : nil }
+
+    /// 選択中のクリップすべてに同じ変更をかける
+    func change(_ name: String, merging: Bool = true, _ body: (inout Clip) -> Void) { let ids = selection; edit(name, merging: merging) { $0.update(ids, body) } }
+
+    func bind<T>(_ name: String, _ path: WritableKeyPath<Clip, T>, _ fallback: T) -> Binding<T> {
+        Binding(get: { self.selectedClips.first?[keyPath: path] ?? fallback }, set: { v in self.change(name) { $0[keyPath: path] = v } })
+    }
+    /// キーフレームに対応した値。複数選択では、動かした分だけをそれぞれに足す。
+    func bind(_ property: AnimProperty) -> Binding<Double> {
+        Binding(get: { guard let c = self.selectedClips.first else { return 0 }; return c.value(property, atLocal: Double(self.playhead - c.start)) }, set: { v in
+            guard let first = self.selectedClips.first else { return }
+            let local = { (c: Clip) in min(max(0, self.playhead - c.start), c.duration) }
+            let delta = v - first.value(property, atLocal: Double(local(first))), many = self.selection.count > 1 && (property == .x || property == .y)
+            self.change(property.label) { c in let l = local(c); c.set(property, many ? c.value(property, atLocal: Double(l)) + delta : v, atLocal: l) }
+        })
+    }
+    func keyState(_ property: AnimProperty) -> ValueRow.KeyState? {
+        guard let c = single else { return nil }
+        let local = min(max(0, playhead - c.start), c.duration)
+        let here = c.keyframes[property.rawValue]?.contains { $0.time == local } ?? false
+        return .init(isOn: c.hasKeyframes(property), isHere: here) { self.change("キーフレーム", merging: false) { if here { $0.removeKeyframe(property, at: local) } else { $0.setKeyframe(property, at: local, value: $0.value(property, atLocal: Double(local))) } } }
+    }
+    func jumpKeyframe(_ direction: Int) {
+        guard let c = single else { return }
+        let times = Set(c.keyframes.values.flatMap { $0.map { $0.time + c.start } }).sorted()
+        if let t = direction > 0 ? times.first(where: { $0 > playhead }) : times.last(where: { $0 < playhead }) { playback.seek(t) }
+    }
+
+    /// 選択中（なければメイン）のクリップを再生位置で切る。all なら、重なっている全トラックを切る。
+    func split(all: Bool = false) {
+        let at = playhead, here = project.tracks.filter { !$0.isLocked }.flatMap(\.clips).filter { $0.start < at && at < $0.end }
+        let chosen = project.expandingGroups(selection), main = Set(project.mainTrack?.clips.map(\.id) ?? [])
+        var hit = here.filter { all || chosen.contains($0.id) }.map(\.id)
+        if hit.isEmpty { hit = here.filter { main.contains($0.id) }.map(\.id) }
+        if hit.isEmpty { hit = here.map(\.id) }
+        guard !hit.isEmpty else { toast = "再生位置にクリップがありません"; return }
+        var made: Set<UUID> = []
+        edit("分割") { p in for id in hit { if let n = p.split(id, at: at) { made.insert(n) } } }
+        selection = made
+    }
+    func deleteSelection(ripple: Bool = false) {
+        if let t = pickedTransition { edit("切り替えの削除") { $0.update(t) { $0.transition = nil } }; pickedTransition = nil; return }
+        guard !selection.isEmpty else { return }
+        let ids = project.expandingGroups(selection)
+        edit("削除") { $0.delete(ids, ripple: ripple); $0.pruneEmptyTracks() }
+    }
+    /// 再生位置より前（または後）を切り落とす
+    func trimToPlayhead(_ edge: TrimEdge) {
+        let at = playhead
+        let ids = selection.isEmpty ? (project.mainTrack?.clip(at: at)).map { [$0.id] } ?? [] : Array(selection)
+        edit(edge == .leading ? "頭を切り落とす" : "後ろを切り落とす") { p in for id in ids { if let c = p.clip(id), c.start < at, at < c.end { p.trim(id, edge: edge, to: at) } } }
+        if edge == .leading, let first = ids.first, let c = project.clip(first) { playback.seek(c.start) }
+    }
+    func duplicate() { var made: Set<UUID> = []; edit("複製") { made = $0.duplicate(selection) }; if !made.isEmpty { selection = made } }
+
+    @ObservationIgnored private var clipboard: [ClipboardItem] = []
+    @ObservationIgnored private var styleBoard: Clip?
+    var canPaste: Bool { !clipboard.isEmpty }
+    var canPasteStyle: Bool { styleBoard != nil }
+    func copy() { clipboard = project.expandingGroups(selection).compactMap { id in project.locate(id).map { ClipboardItem(clip: project.tracks[$0.track].clips[$0.clip], track: $0.track) } }; if let c = single { styleBoard = c } }
+    func cut() { copy(); deleteSelection() }
+    func paste() { var made: Set<UUID> = []; edit("貼り付け") { made = $0.paste(clipboard, at: playhead) }; if !made.isEmpty { selection = made } }
+    /// 見た目だけを移す
+    func pasteStyle() {
+        guard let s = styleBoard else { return }
+        change("見た目の貼り付け", merging: false) { c in
+            c.color = s.color; c.filterID = s.filterID; c.filterAmount = s.filterAmount; c.lutPath = s.lutPath; c.lutAmount = s.lutAmount
+            c.effects = s.effects.map { var e = $0; e.id = UUID(); return e }
+            c.opacity = s.opacity; c.blend = s.blend; c.cornerRadius = s.cornerRadius; c.borderWidth = s.borderWidth; c.borderColor = s.borderColor; c.shadow = s.shadow
+            c.animIn = s.animIn; c.animOut = s.animOut; c.animLoop = s.animLoop
+            if let from = s.title, var to = c.title {
+                // 文字はそのままに、書体と色だけをそろえる
+                let texts = to.texts, src = from.elements.filter { $0.kind == .text }
+                var i = 0
+                for k in to.elements.indices where to.elements[k].kind == .text { let f = src[min(i, src.count - 1)]; to.elements[k].font = f.font; to.elements[k].color = f.color; to.elements[k].color2 = f.color2; to.elements[k].strokes = f.strokes; to.elements[k].plate = f.plate; i += 1 }
+                to.texts = texts; c.title = to
+            }
+        }
+    }
+    func group(_ on: Bool) { let id = on ? UUID() : nil; change(on ? "グループ化" : "グループ解除", merging: false) { $0.groupID = id } }
+    func selectAll() { selection = Set(project.tracks.filter { !$0.isLocked }.flatMap(\.clips).map(\.id)) }
+    func nudge(_ d: Int) { guard !selection.isEmpty else { playback.seek(playhead + d); return }; edit("移動", merging: true) { $0.move($0.expandingGroups(selection), by: d, trackDelta: 0) } }
+    func jumpCut(_ direction: Int) {
+        let edges = Set(project.tracks.flatMap(\.clips).flatMap { [$0.start, $0.end] } + [0]).sorted()
+        if let e = direction > 0 ? edges.first(where: { $0 > playhead }) : edges.last(where: { $0 < playhead }) { playback.seek(e) }
+    }
+    func toggleMarker() { edit("マーカー") { p in if let i = p.markers.firstIndex(where: { $0.frame == playhead && $0.kind != .beat }) { p.markers.remove(at: i) } else { p.markers.append(Marker(frame: playhead)); p.markers.sort { $0.frame < $1.frame } } } }
+
+    // MARK: 時間のかかる操作
+
+    /// 声のない所を切り落とす
+    func cutSilence() {
+        guard let c = single, let m = project.mediaItem(for: c), m.hasAudio else { toast = "声の入ったクリップを1つ選んでください"; return }
+        Task {
+            busy = ("無音を探しています", nil)
+            let r = await Analyzer.voicedRanges(m)
+            busy = nil
+            let lo = c.sourceStart, hi = c.sourceStart + c.sourceLength(fps: project.fps)
+            let keep = (r ?? []).compactMap { x -> ClosedRange<Double>? in let a = max(lo, x.lowerBound), b = min(hi, x.upperBound); return b - a > 0.15 ? a...b : nil }
+            guard !keep.isEmpty else { toast = "声の入った部分が見つかりませんでした"; return }
+            let before = project.duration
+            edit("無音カット") { $0.keepSourceRanges(c.id, keep) }
+            toast = "無音を \(String(format: "%.1f", project.seconds(before - project.duration))) 秒詰めました"
+        }
+    }
+
+    /// 話し声を字幕にする
+    func transcribe(preset: String = "caption") {
+        let pool = selection.isEmpty ? project.tracks.flatMap(\.clips) : selectedClips
+        let targets = pool.filter { c in c.audio.role != .music && c.audio.role != .effect && !c.isReversed && (project.mediaItem(for: c)?.hasAudio ?? false) }
+        guard !targets.isEmpty else { toast = "声の入ったクリップがありません"; return }
+        Task {
+            var cues: [SubtitleCue] = [], cache: [UUID: [SubtitleCue]] = [:]
+            do {
+                for (i, c) in targets.enumerated() {
+                    guard let m = project.mediaItem(for: c) else { continue }
+                    let part = Double(i) / Double(targets.count)
+                    busy = ("音声を読み取っています", part)
+                    let found: [SubtitleCue]
+                    if let hit = cache[m.id] { found = hit } else { found = try await Transcriber.transcribe(m) { s in Task { @MainActor in self.busy = (s, part) } }; cache[m.id] = found }
+                    let lo = c.sourceStart, hi = lo + c.sourceLength(fps: project.fps), base = project.seconds(c.start)
+                    for q in found where q.end > lo && q.start < hi { cues.append(SubtitleCue(start: base + (max(lo, q.start) - lo) / c.speed, end: base + (min(hi, q.end) - lo) / c.speed, text: q.text)) }
+                }
+                try? await Task.sleep(for: .milliseconds(60)); busy = nil
+                if cues.isEmpty { toast = "話し声は見つかりませんでした" } else { edit("自動字幕") { $0.addSubtitles(cues, preset: preset) }; toast = "字幕を \(cues.count) 個置きました。文字は右側で直せます" }
+            } catch { busy = nil; toast = "字幕を作れませんでした。\(error.localizedDescription)" }
+        }
+    }
+
+    /// テンプレートから組み立てる
+    func build(_ t: ProjectTemplate, _ o: TemplateOptions, _ items: [MediaItem], replacing: Bool) {
+        lastBuild = (t, o, items)
+        Task {
+            busy = ("タイムラインを組み立てています", nil)
+            let made = await Task.detached(priority: .userInitiated) { () -> Project in
+                var p = TemplateBuilder.build(t, items: items, options: o) { BuiltInAudio.music($0, duration: $1) }
+                BuiltInAudio.fillEffects(&p)
+                return p
+            }.value
+            busy = nil; sheet = nil
+            if replacing, isOpen {
+                edit("テンプレートで作り直し") { p in
+                    let extra = p.media.filter { m in !made.media.contains { $0.id == m.id } && !BuiltInAudio.isBuiltIn(m.path) }
+                    p.settings = made.settings; p.tracks = made.tracks; p.markers = made.markers; p.media = made.media + extra
+                }
+                selection = []; playback.seek(0)
+            } else {
+                open(made)
+                let extra = items.filter { m in !made.media.contains { $0.id == m.id } }
+                if !extra.isEmpty { project.media += extra; hasUnsaved = true; saveNow() }
+            }
+        }
+    }
+    func newEmpty(_ a: AspectPreset = .landscape) {
+        let f = DateFormatter(); f.dateFormat = "M月d日の動画"
+        let s = a.size
+        open(Project(name: f.string(from: Date()), settings: ProjectSettings(width: s.0, height: s.1, fps: 30)))
+    }
+}
+
+/// 左の棚からタイムラインへ渡す部品
+enum Part: Equatable {
+    case media([UUID]), title(String), transition(String), filter(String), effect(String), overlay(String), background(BackgroundSpec), adjustment, sound(String), music(String)
+
+    static let prefix = "koma-part:"
+    /// ドラッグ中に受け渡す文字列
+    var token: String {
+        let body = switch self {
+        case .media(let ids): "media|" + ids.map(\.uuidString).joined(separator: ",")
+        case .title(let s): "title|" + s
+        case .transition(let s): "transition|" + s
+        case .filter(let s): "filter|" + s
+        case .effect(let s): "effect|" + s
+        case .overlay(let s): "overlay|" + s
+        case .sound(let s): "sound|" + s
+        case .music(let s): "music|" + s
+        case .adjustment: "adjustment|"
+        case .background(let b): "background|" + ((try? JSONEncoder().encode(b)).map { $0.base64EncodedString() } ?? "")
+        }
+        return Self.prefix + body
+    }
+    init?(token: String) {
+        guard token.hasPrefix(Self.prefix) else { return nil }
+        let p = token.dropFirst(Self.prefix.count).split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        guard p.count == 2 else { return nil }
+        switch p[0] {
+        case "media": self = .media(p[1].split(separator: ",").compactMap { UUID(uuidString: String($0)) })
+        case "title": self = .title(p[1])
+        case "transition": self = .transition(p[1])
+        case "filter": self = .filter(p[1])
+        case "effect": self = .effect(p[1])
+        case "overlay": self = .overlay(p[1])
+        case "sound": self = .sound(p[1])
+        case "music": self = .music(p[1])
+        case "adjustment": self = .adjustment
+        case "background": guard let d = Data(base64Encoded: p[1]), let b = try? JSONDecoder().decode(BackgroundSpec.self, from: d) else { return nil }; self = .background(b)
+        default: return nil
+        }
+    }
+}
+
+enum LibraryTab: String, CaseIterable, Identifiable {
+    case media, templates, titles, transitions, filters, effects, overlays, audio
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .media: "素材"
+        case .templates: "テンプレ"
+        case .titles: "題字"
+        case .transitions: "切り替え"
+        case .filters: "フィルター"
+        case .effects: "エフェクト"
+        case .overlays: "飾り"
+        case .audio: "音"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .media: "photo.on.rectangle"
+        case .templates: "wand.and.stars"
+        case .titles: "textformat"
+        case .transitions: "rectangle.righthalf.inset.filled.arrow.right"
+        case .filters: "camera.filters"
+        case .effects: "sparkles"
+        case .overlays: "square.stack.3d.up"
+        case .audio: "music.note"
+        }
+    }
+}
