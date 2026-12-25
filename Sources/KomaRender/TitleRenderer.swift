@@ -327,7 +327,18 @@ final class TitleRenderer: @unchecked Sendable {
             m = m.rotated(by: g.angle - st.rotation * .pi / 180).scaledBy(x: st.scale, y: st.scale)
             return m.translatedBy(x: g.origin.x - g.center.x, y: g.origin.y - g.center.y)
         }
+        // 明るい空や雪の上でも白い文字が溶けないよう、暗い影には輪郭に沿った細い影を重ねる
+        let isCrisp = hasShadow && e.plate == nil && e.color.a >= 1 && max(e.shadowColor.r, e.shadowColor.g, e.shadowColor.b) < 0.2 && min(e.color.r, e.color.g) > 0.5
         func paint(_ path: CGPath, shadowed: Bool) {
+            guard isCrisp, shadowed else { return fill(path, shadowed: shadowed) }
+            ctx.saveGState(); ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: -0.012 * l.size * scale), blur: 0.075 * l.size * scale, color: e.shadowColor.with(alpha: min(0.75, e.shadowColor.a * 1.35)).cgColor)
+            ctx.setFillColor(e.color.cgColor); ctx.addPath(path); ctx.fillPath(); ctx.restoreGState()
+            fill(path, shadowed: true)
+            ctx.endTransparencyLayer(); ctx.restoreGState()
+        }
+        func fill(_ path: CGPath, shadowed: Bool) {
             ctx.setLineJoin(.round); ctx.setLineCap(.round)
             var first = shadowed && e.plate == nil
             // 外側の縁から順に重ねる

@@ -69,6 +69,8 @@ case "samples":
     let folder = URL(fileURLWithPath: arguments.count > 1 ? arguments[1] : "samples")
     do { try await SampleMedia.make(in: folder, photos: option("photos").flatMap(Int.init) ?? 36, movies: option("movies").flatMap(Int.init) ?? 6) } catch { fail("失敗: \(error)") }
     print(folder.path)
+case "catalog":
+    print("テンプレート \(ProjectTemplates.all.count)、テーマ \(Themes.all.count)、題字 \(TitlePresets.all.count)、切り替え \(Catalog.transitions.count)、フィルター \(Filters.all.count)、エフェクト \(Catalog.effects.count)、飾り \(Catalog.overlays.count)、BGM \(Music.styles.count)、効果音 \(SoundEffects.all.count)")
 case "icon":
     // koma-cli icon <file.iconset>
     guard arguments.count > 1 else { fail("保存先を指定してください") }

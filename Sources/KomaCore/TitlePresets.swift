@@ -166,12 +166,12 @@ public enum TitlePresets {
 
     static let months: [TitlePreset] = [
         p("monthBig", "月 大きな数字", "月・日付", 2.2, [
-            .text("4", font: "Futura-Bold", size: 0.56, dy: -0.05) { anim(&$0, "charMask", 0.6, out: "slideUp"); soft(&$0, 0.3) },
+            .text("4", font: "Futura-Bold", size: 0.56, dy: -0.05) { anim(&$0, "charMask", 0.6, out: "slideUp"); soft(&$0, 0.45) },
             .text("April", font: "SnellRoundhand-Bold", size: 0.15, dx: 0.02, dy: 0.31, color: sun) { anim(&$0, "wipe", 0.7, delay: 0.3); soft(&$0, 0.5) },
         ]),
         p("monthLine", "月 すっきり", "月・日付", 2.4, [
-            .text("4月", font: "HiraginoSans-W8", size: 0.19, dy: -0.03) { anim(&$0, "rise", 0.6, out: "fade"); soft(&$0, 0.4) },
-            .shape(.line, w: 0.18, h: 0.006, dy: 0.1) { anim(&$0, "wipe", 0.5, delay: 0.25) },
+            .text("4月", font: "HiraginoSans-W8", size: 0.19, dy: -0.03) { anim(&$0, "rise", 0.6, out: "fade"); soft(&$0, 0.5, 0.3) },
+            .shape(.line, w: 0.18, h: 0.006, dy: 0.1) { anim(&$0, "wipe", 0.5, delay: 0.25); $0.shadowColor = RGBA(0, 0, 0, 0.5); $0.shadowBlur = 0.02 },
             .text("APRIL", font: "Futura-Medium", size: 0.042, dy: 0.15) { $0.tracking = 0.6; anim(&$0, "fade", 0.6, delay: 0.4); soft(&$0) },
         ]),
         p("monthCorner", "月 すみに小さく", "月・日付", 3, x: 0.06, y: 0.12, [

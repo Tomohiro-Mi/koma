@@ -1,5 +1,5 @@
 #!/bin/bash
-# Koma.app を組み立てる: scripts/build-app.sh [debug|release]
+# Koma.app を組み立てる: scripts/build-app.sh [debug|release] [--install]
 # できあがりは ~/Library/Caches/koma-app に置く（同期フォルダーに大きな生成物を入れないため）
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -45,4 +45,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 codesign --force --sign - "$APP" 2>&1 | grep -v "replacing existing" || true
+if [ "${2:-}" = --install ]; then
+  # 前の版は消さずにゴミ箱へ移す
+  DEST="$HOME/Applications"; mkdir -p "$DEST"
+  [ -d "$DEST/Koma.app" ] && mv "$DEST/Koma.app" "$HOME/.Trash/Koma-$(date +%Y%m%d-%H%M%S).app"
+  cp -R "$APP" "$DEST/"; APP="$DEST/Koma.app"
+fi
 echo "$APP"
