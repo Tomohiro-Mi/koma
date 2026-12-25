@@ -613,7 +613,7 @@ struct AudioSection: View {
                     }
                 }
                 if editor.single != nil, let m = editor.project.mediaItem(for: c) {
-                    if m.kind == .video { Button("音を切り離す") { editor.edit("音の切り離し") { $0.detachAudio(c.id) } }.buttonStyle(QuietButton(wide: true)) }
+                    if m.kind == .video { Button("音を切り離す") { editor.detachAudio() }.buttonStyle(QuietButton(wide: true)) }
                     if c.audio.role != .music { Button("無音を詰める") { editor.cutSilence() }.buttonStyle(QuietButton(wide: true)); Button("話し声を字幕にする") { editor.transcribe() }.buttonStyle(QuietButton(wide: true)) }
                 }
             }

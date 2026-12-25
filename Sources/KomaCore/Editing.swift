@@ -91,20 +91,20 @@ public extension Project {
             cursor += tracks[m].clips[i].duration
         }
         let after = Dictionary(tracks[m].clips.map { ($0.id, $0.start) }, uniquingKeysWith: { a, _ in a })
+        /// 元の位置で下にあったクリップの動きに合わせた、新しい位置
+        func follow(_ frame: Int) -> Int? {
+            guard let k = before.firstIndex(where: { $0.start <= frame && frame < $0.end }) else { return nil }
+            if let moved = after[before[k].id] { return max(0, frame + moved - before[k].start) }
+            if let next = before[(k + 1)...].first(where: { after[$0.id] != nil }) { return after[next.id] }
+            return max(0, min(frame, cursor))
+        }
         for t in tracks.indices where t != m {
-            for c in tracks[t].clips.indices {
-                let clip = tracks[t].clips[c]
-                guard clip.audio.role != .music || tracks[t].kind == .video,
-                      let k = before.firstIndex(where: { $0.start <= clip.start && clip.start < $0.end }) else { continue }
-                if let moved = after[before[k].id] {
-                    tracks[t].clips[c].start = max(0, clip.start + moved - before[k].start)
-                } else if let next = before[(k + 1)...].first(where: { after[$0.id] != nil }) {
-                    tracks[t].clips[c].start = after[next.id]!
-                } else {
-                    tracks[t].clips[c].start = max(0, min(clip.start, cursor))
-                }
+            for c in tracks[t].clips.indices where tracks[t].clips[c].audio.role != .music || tracks[t].kind == .video {
+                if let f = follow(tracks[t].clips[c].start) { tracks[t].clips[c].start = f }
             }
         }
+        // 拍は BGM に付いているので動かさない
+        for i in markers.indices where markers[i].kind != .beat { if let f = follow(markers[i].frame) { markers[i].frame = f } }
         relocateOverlaps()
     }
 

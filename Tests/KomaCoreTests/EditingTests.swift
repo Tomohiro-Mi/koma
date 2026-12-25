@@ -81,6 +81,12 @@ private func hasNoOverlap(_ p: Project) -> Bool {
         #expect(p.clip(title.id)!.start == 95)
     }
 
+    @Test func markersFollowMainButBeatsStay() {
+        var p = sample()
+        p.markers = [Marker(frame: 70, kind: .chapter), Marker(frame: 160), Marker(frame: 160, kind: .beat)]
+        p.delete([p.tracks[0].clips[0].id])
+        #expect(p.markers.map(\.frame) == [10, 100, 160])
+    }
     @Test func musicStaysWhenMainChanges() {
         var p = sample([60, 90, 30])
         let m = MediaItem(kind: .audio, path: "/tmp/a.m4a", name: "a", duration: 60)

@@ -632,7 +632,7 @@ final class TimelineNSView: NSView {
             menu.addItem(.separator())
             if c?.mediaID != nil || c?.isPlaceholder == true { add("素材を差し替える…") { [editor] in editor.pickFiles { urls in editor.importMedia(urls) { editor.fill(from: id, with: $0) } } } }
             if m?.kind == .video, m?.hasAudio == true {
-                add("音を切り離す") { [editor] in editor.edit("音の切り離し") { p in for i in editor.selection { p.detachAudio(i) } } }
+                add("音を切り離す") { [editor] in editor.detachAudio() }
             }
             if m?.hasAudio == true {
                 add("無音を詰める") { [editor] in editor.cutSilence() }

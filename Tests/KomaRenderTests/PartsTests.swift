@@ -71,6 +71,13 @@ private func difference(_ a: [Float], _ b: [Float]) -> Double { Double(vDSP.mean
             for y in [0, 45, 89] { for x in [0, 1, 20, 140, 158, 159] { #expect(abs(at(x, y) - at(10, 45)) < 3, "\(w)×\(h) の (\(x), \(y))") } }
         }
     }
+    @Test func subtitlesFollowTheVoice() {
+        let cues = Transcriber.cues([("今年は", 0, 1), ("京都。", 1, 3), ("花火", 3, 6), ("大会。", 6, 9)])
+        #expect(cues.map(\.text) == ["今年は京都", "花火大会"])
+        let t = Transcriber.tighten(cues, to: [0.2...2.4, 5.0...7.0])
+        #expect(abs(t[0].start - 0.15) < 0.001 && abs(t[0].end - 2.7) < 0.001)
+        #expect(abs(t[1].start - 4.95) < 0.001 && abs(t[1].end - 7.3) < 0.001)
+    }
     @Test func fontsExist() {
         for f in FontCatalog.all { #expect(CTFontCopyPostScriptName(CTFontCreateWithName(f.id as CFString, 20, nil)) as String == f.id) }
     }

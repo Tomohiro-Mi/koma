@@ -82,7 +82,7 @@ struct ValueRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(label).font(.system(size: 12)).foregroundStyle(abs(value - initial) > 0.0005 ? Ink.text : Ink.dim).frame(width: 74, alignment: .leading).lineLimit(1)
+            Text(label).font(.system(size: 12)).foregroundStyle(abs(value - initial) > 0.0005 ? Ink.text : Ink.dim).lineLimit(1).minimumScaleFactor(0.8).frame(width: 74, alignment: .leading)
                 .contentShape(Rectangle()).onTapGesture(count: 2) { value = initial }.help("ダブルクリックで初期値に戻す")
             Slider(value: $value, in: range).controlSize(.mini).tint(Ink.mark.opacity(0.9)).accessibilityLabel(label)
             NumberField(value: Binding(get: { value * scale }, set: { value = $0 / scale }), digits: digits, suffix: suffix, range: (range.lowerBound * scale)...(range.upperBound * scale)).frame(width: 52)

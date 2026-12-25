@@ -1,6 +1,7 @@
 #if DEBUG
 import AppKit
 import KomaCore
+import ObjectiveC
 
 /// 開発中の確認用。KOMA_DRIVE で渡したフォルダーの cmd を読み、本物と同じマウス・キー操作をアプリの中だけに流す。
 /// 製品版には入らない。
@@ -13,6 +14,8 @@ import KomaCore
 
     static func start(_ editor: Editor) { if let p = ProcessInfo.processInfo.environment["KOMA_DRIVE"] { shared = TestDriver(URL(fileURLWithPath: p), editor) } }
     init(_ folder: URL, _ editor: Editor) {
+        // AppKit は途中の例外を黙って受け止めるので、投げられた場所を必ず残す
+        objc_setExceptionPreprocessor { e in FileHandle.standardError.write(Data("例外: \(e)\n\(Thread.callStackSymbols.prefix(16).joined(separator: "\n"))\n".utf8)); return e }
         self.folder = folder; self.editor = editor
         editor.playback.player.isMuted = true
         Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.poll() } }
@@ -65,6 +68,21 @@ import KomaCore
         case "part": if let p = Part(token: a[1]) { editor.add(p, at: n.first.map { Int($0) }, track: n.count > 1 ? Int(n[1]) : nil) } else { out.append("部品なし \(a[1])") }
         case "time": // 直前の操作から、画面に映し終わるまでの時間
             let t = Date(); await rest(5); while !editor.playback.isSettled { await rest(4) }; out.append("\(line.dropFirst(5)): \(Int(Date().timeIntervalSince(t) * 1000)) ms")
+        case "srtin": SubtitleFiles.load(editor)
+        case "srtout": SubtitleFiles.save(editor)
+        case "menu": // メニューバーの項目を名前で実行する
+            func find(_ m: NSMenu) -> (NSMenu, Int)? { m.update(); for (i, x) in m.items.enumerated() { if x.title == a.dropFirst().joined(separator: " ") { return (m, i) }; if let s = x.submenu, let f = find(s) { return f } }; return nil }
+            if let (m, i) = NSApp.mainMenu.flatMap(find) { if m.items[i].isEnabled { m.performActionForItem(at: i) } else { out.append("無効: \(m.items[i].title)") } } else { out.append("メニューなし \(line)") }
+        case "dropon": // dropon x y 部品または/ファイル — 実際のドラッグと同じ受け口に渡す
+            guard let w = window, let root = w.contentView else { return }
+            let q = CGPoint(x: n[0], y: w.frame.height - n[1]), what = a.dropFirst(3).joined(separator: " ")
+            var v = root.hitTest(root.superview?.convert(q, from: nil) ?? q)
+            while let x = v, !(x is TimelineNSView || x is CanvasOverlay) { v = x.superview }
+            guard let v else { out.append("受け口なし"); return }
+            let d = FakeDrag(q, w, what)
+            _ = v.draggingEntered(d); if v is TimelineNSView { _ = v.draggingUpdated(d) }; await rest(150)
+            if a.contains("hold") { return }
+            out.append("受け取り \(v.performDragOperation(d))")
         case "wait": await rest(Int(n[0]))
         case "open": editor.open(file: URL(fileURLWithPath: String(line.dropFirst(5))))
         case "import": editor.importMedia([URL(fileURLWithPath: String(line.dropFirst(7)))])
@@ -77,5 +95,27 @@ import KomaCore
         default: out.append("? \(line)")
         }
     }
+}
+
+private final class FakeDrag: NSObject, NSDraggingInfo {
+    let draggingPasteboard = NSPasteboard(name: .init("koma-test-drag")), draggingLocation: CGPoint
+    weak var draggingDestinationWindow: NSWindow?
+    init(_ p: CGPoint, _ w: NSWindow, _ what: String) {
+        draggingLocation = p; draggingDestinationWindow = w
+        draggingPasteboard.clearContents()
+        if what.hasPrefix("/") { draggingPasteboard.writeObjects([URL(fileURLWithPath: what) as NSURL]) } else { draggingPasteboard.setString(what, forType: .string) }
+    }
+    var draggingSourceOperationMask: NSDragOperation { .copy }
+    var draggedImageLocation: CGPoint { draggingLocation }
+    var draggedImage: NSImage? { nil }
+    var draggingSource: Any? { nil }
+    var draggingSequenceNumber: Int { 1 }
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+    func slideDraggedImage(to: CGPoint) {}
+    func resetSpringLoading() {}
+    func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?, classes: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any], using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
 }
 #endif

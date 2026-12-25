@@ -192,6 +192,7 @@ import SwiftUI
         edit("素材のつなぎ直し") { p in
             for i in p.media.indices where p.media[i].isMissing { if let u = files[p.media[i].url.lastPathComponent] { p.media[i].path = u.path; fixed += 1 } }
         }
+        if case .missing = sheet, !project.media.contains(where: \.isMissing) { sheet = nil }
         toast = fixed > 0 ? "\(fixed) 件をつなぎ直しました" : "同じ名前のファイルは見つかりませんでした"
     }
 
@@ -437,10 +438,18 @@ import SwiftUI
         }
     }
 
+    func detachAudio() {
+        let ids = selection
+        var made: Set<UUID> = []
+        edit("音の切り離し") { p in for i in ids { if let a = p.detachAudio(i) { made.insert(a) } } }
+        if made.isEmpty { toast = "切り離せる音がありません。音のある動画を選び、消音になっていないか確かめてください" } else { selection = made }
+    }
+
     /// 話し声を字幕にする
     func transcribe(preset: String = "caption") {
-        let pool = selection.isEmpty ? project.tracks.flatMap(\.clips) : selectedClips
-        let targets = pool.filter { c in c.audio.role != .music && c.audio.role != .effect && !c.isReversed && (project.mediaItem(for: c)?.hasAudio ?? false) }
+        // 選んでいるときは役割を問わず聞き取り、選んでいないときは BGM と効果音を除く
+        let isChosen = !selection.isEmpty, pool = isChosen ? selectedClips : project.tracks.flatMap(\.clips)
+        let targets = pool.filter { c in (isChosen || c.audio.role != .music && c.audio.role != .effect) && !c.isReversed && (project.mediaItem(for: c)?.hasAudio ?? false) }
         guard !targets.isEmpty else { toast = "声の入ったクリップがありません"; return }
         Task {
             var cues: [SubtitleCue] = [], cache: [UUID: [SubtitleCue]] = [:]

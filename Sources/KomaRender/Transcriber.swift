@@ -44,7 +44,7 @@ public enum Transcriber {
             return out
         }
         if let end = try await analyzer.analyzeSequence(from: try AVAudioFile(forReading: file)) { try await analyzer.finalizeAndFinish(through: end) } else { await analyzer.cancelAndFinishNow() }
-        return cues(try await words.value)
+        return tighten(cues(try await words.value), to: await Analyzer.voicedRanges(item) ?? [])
     }
 
     private static func write(_ s: [Float], _ url: URL) throws {
@@ -54,6 +54,17 @@ public enum Transcriber {
         b.frameLength = b.frameCapacity
         s.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress!, count: s.count) }
         try f.write(from: b)
+    }
+
+    /// 前後の無音を含んだ時刻を、実際に声が出ている所へ寄せる
+    static func tighten(_ cues: [SubtitleCue], to voiced: [ClosedRange<Double>]) -> [SubtitleCue] {
+        cues.map { q in
+            let inside = voiced.filter { $0.upperBound > q.start + 0.05 && $0.lowerBound < q.end - 0.05 }
+            guard let first = inside.first, let last = inside.last else { return q }
+            var r = q
+            r.start = max(q.start, first.lowerBound - 0.05); r.end = max(r.start + 0.6, min(q.end, last.upperBound + 0.3))
+            return r
+        }
     }
 
     /// 言葉の並びを、句点・間・長さで読みやすく区切る

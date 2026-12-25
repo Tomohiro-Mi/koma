@@ -21,6 +21,7 @@ struct EditorView: View {
                     VStack(spacing: 0) {
                         CanvasRep(editor: editor, revision: editor.revision, selection: editor.selection, frame: editor.playback.frame, isPlaying: editor.playback.isPlaying, guides: guides)
                             .overlay(alignment: .top) { if let n = editor.playback.note { HStack(spacing: 6) { ProgressView().controlSize(.small); Text(n).font(.system(size: 12)) }.padding(.horizontal, 12).padding(.vertical, 7).background(Ink.raised, in: Capsule()).padding(.top, 14) } }
+                            .overlay(alignment: .bottom) { if let t = editor.toast { ToastView(text: t).padding(.horizontal, 20).padding(.bottom, 24) } }
                         Transport(guides: $guides)
                     }.frame(minWidth: 320)
                     Rectangle().fill(Ink.canvas).frame(width: 1)
@@ -31,6 +32,8 @@ struct EditorView: View {
                 TimelineRep(editor: editor, revision: editor.revision, selection: editor.selection, picked: editor.pickedTransition, frame: editor.playback.frame, isPlaying: editor.playback.isPlaying, zoom: $zoom).frame(height: timelineHeight)
             }
             .onAppear { if !fitted { fitted = true; zoom = min(6, TimelineNSView.fit(editor.project.duration, width: g.size.width)) } }
+            // 空のところに最初の素材が入ったら、全体が見える幅にする
+            .onChange(of: editor.project.duration == 0) { if editor.project.duration > 0 { zoom = min(6, TimelineNSView.fit(editor.project.duration, width: g.size.width)) } }
             .onChange(of: editor.project.id) { zoom = min(6, TimelineNSView.fit(editor.project.duration, width: g.size.width)) }
         }.background(Ink.canvas).foregroundStyle(Ink.text)
     }

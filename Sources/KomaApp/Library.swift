@@ -123,6 +123,7 @@ struct MediaShelf: View {
             }
         }
     }
+    private var slots: [Clip] { editor.project.tracks.filter { $0.kind == .video }.flatMap(\.clips).filter(\.isPlaceholder).sorted { $0.start < $1.start } }
     private var used: Set<UUID> { Set(editor.project.tracks.flatMap(\.clips).compactMap(\.mediaID)) }
 
     var body: some View {
@@ -143,6 +144,7 @@ struct MediaShelf: View {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) { ForEach(items) { cell($0, isUsed: used.contains($0.id)) } }.padding(.bottom, 12)
                 }
                 HStack(spacing: 6) {
+                    if let slot = slots.first { Button("空き枠に入れる") { editor.fill(from: slot.id, with: Self.spread(chosen, slots.count, isWhole: picked.isEmpty)); picked = [] }.buttonStyle(MarkButton(wide: true)).help("選んだ素材（選んでいなければ全部）を、空き枠へ順番に入れます") }
                     Button(picked.isEmpty ? "すべて並べる" : "\(picked.count) 個を並べる") { editor.addToTimeline(chosen); picked = [] }.buttonStyle(QuietButton(wide: true))
                 }
             }
@@ -164,6 +166,11 @@ struct MediaShelf: View {
                 if !urls.isEmpty { editor.importMedia(urls) }
             }
         }
+    }
+    /// 全部を入れようとして枠が足りないときは、頭から埋めずに全体から均等に選ぶ
+    private static func spread(_ all: [MediaItem], _ n: Int, isWhole: Bool) -> [MediaItem] {
+        let v = all.filter { $0.kind != .audio }
+        return isWhole && v.count > n ? (0..<n).map { v[$0 * v.count / n] } : v
     }
     private var chosen: [MediaItem] { picked.isEmpty ? items : items.filter { picked.contains($0.id) } }
 

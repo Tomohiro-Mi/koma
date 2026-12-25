@@ -5,6 +5,8 @@ import SwiftUI
 
 @main struct KomaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    // 編集内容は自動保存しているので、異常終了のあとに「窓を開き直しますか」と聞かせない
+    init() { UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true, "NSQuitAlwaysKeepsWindows": false]) }
     var body: some Scene {
         Window("Koma", id: "main") {
             RootView().environment(delegate.editor).frame(minWidth: 1080, minHeight: 680).preferredColorScheme(.dark).tint(Ink.mark)
@@ -85,7 +87,7 @@ struct RootView: View {
                     if let v = b.progress { ProgressView(value: v).tint(Ink.mark) } else { ProgressView().progressViewStyle(.linear).tint(Ink.mark) }
                 }.padding(18).frame(width: 320).background(Ink.raised, in: RoundedRectangle(cornerRadius: 8)).foregroundStyle(Ink.text)
             }
-            VStack { Spacer(); if let t = editor.toast { ToastView(text: t).padding(.bottom, editor.isOpen ? 350 : 28) } }
+            if !editor.isOpen, let t = editor.toast { VStack { Spacer(); ToastView(text: t).padding(.bottom, 28) } }
         }
         .sheet(item: $editor.sheet) { s in
             Group {
@@ -143,7 +145,7 @@ struct KomaCommands: Commands {
             Button("グループにする") { editor.group(true) }.keyboardShortcut("g")
             Button("グループを解く") { editor.group(false) }.keyboardShortcut("g", modifiers: [.command, .shift])
             Divider()
-            Button("音を切り離す") { let ids = editor.selection; editor.edit("音の切り離し") { p in for i in ids { p.detachAudio(i) } } }
+            Button("音を切り離す") { editor.detachAudio() }
             Button("無音を詰める") { editor.cutSilence() }
             Button("話し声を字幕にする") { editor.transcribe() }
         }

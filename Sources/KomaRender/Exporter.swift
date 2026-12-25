@@ -244,6 +244,10 @@ public final class Exporter: @unchecked Sendable {
 
     /// 1コマを画像にする
     public static func still(_ project: Project, frame: Int, size: CGSize? = nil) async throws -> CGImage {
+        // 絵だけでよいので、音の準備は待たない（映像より後ろの、音だけの部分は除く）
+        var silent = project
+        for i in silent.tracks.indices where silent.tracks[i].kind == .audio { silent.tracks[i].clips = [] }
+        let project = frame < silent.duration ? silent : project
         await CompositionBuilder.prepare(project)
         let built = CompositionBuilder.build(project), size = size ?? project.settings.size
         let g = AVAssetImageGenerator(asset: built.composition)
