@@ -29,6 +29,8 @@ private func fakeMusic(_ s: MusicStyle, _ d: Double) -> MediaItem { MediaItem(ki
         var cursor = 0
         for c in p.tracks[0].clips { #expect(c.start == cursor && c.duration > 0); cursor = c.end }
         for track in p.tracks { for (a, b) in zip(track.clips, track.clips.dropFirst()) { #expect(a.end <= b.start) } }
+        // 最後に消えていく先の色が、締めの背景とそろっていること
+        if p.tracks[0].clips.last?.animOut?.type == "fade" { #expect(p.settings.background == BackgroundSpec(.solid, .black)) }
         #expect(p.duration == cursor, "題字や飾りが本編からはみ出している")
         for c in p.tracks.flatMap(\.clips) {
             if let item = p.mediaItem(for: c), item.kind == .video {

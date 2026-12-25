@@ -649,7 +649,8 @@ private final class Assembler {
     func finish(renderMusic: (MusicStyle, Double) throws -> MediaItem) rethrows -> Project {
         addTransitions()
         let total = main.last?.end ?? 0
-        let backdrop = theme.usesCards ? theme.backdrop : BackgroundSpec(.solid, theme.backdrop.colorA.luminance < 0.2 ? theme.backdrop.colorA : .black)
+        // 締めは黒へ消えるので、地も同じ黒にする（わずかでも色が付いていると、最後に浮いて見える）
+        let backdrop = theme.usesCards ? theme.backdrop : BackgroundSpec(.solid, .black)
         var p = Project(name: options.title.isEmpty ? template.name : options.title.replacingOccurrences(of: "\n", with: " "),
                         settings: ProjectSettings(width: width, height: height, fps: fps, background: backdrop))
         p.media = all.filter { used[$0.id] != nil }

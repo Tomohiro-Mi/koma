@@ -78,6 +78,11 @@ private func difference(_ a: [Float], _ b: [Float]) -> Double { Double(vDSP.mean
         #expect(abs(t[0].start - 0.15) < 0.001 && abs(t[0].end - 2.7) < 0.001)
         #expect(abs(t[1].start - 4.95) < 0.001 && abs(t[1].end - 7.3) < 0.001)
     }
+    /// 何もない所と、最後に消えたあとは真っ黒であること
+    @Test func emptyCanvasIsBlack() {
+        let px = pixels(FrameRenderer.shared.render(RenderPlan(Project(name: "")), frame: 0, size: small) { _ in nil })
+        #expect(stride(from: 0, to: px.count, by: 4).allSatisfy { px[$0] == 0 && px[$0 + 1] == 0 && px[$0 + 2] == 0 })
+    }
     @Test func fontsExist() {
         for f in FontCatalog.all { #expect(CTFontCopyPostScriptName(CTFontCreateWithName(f.id as CFString, 20, nil)) as String == f.id) }
     }
