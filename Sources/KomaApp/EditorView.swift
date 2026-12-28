@@ -20,7 +20,7 @@ struct EditorView: View {
                     Divide(vertical: true) { libraryWidth = min(max(libraryWidth + $0, 280), 620) }
                     VStack(spacing: 0) {
                         CanvasRep(editor: editor, revision: editor.revision, selection: editor.selection, frame: editor.playback.frame, isPlaying: editor.playback.isPlaying, guides: guides, isPicking: editor.isPickingColor)
-                            .overlay(alignment: .top) { if let n = editor.playback.note { HStack(spacing: 6) { ProgressView().controlSize(.small); Text(n).font(.system(size: 12)) }.padding(.horizontal, 12).padding(.vertical, 7).background(Ink.raised, in: Capsule()).padding(.top, 14) } }
+                            .overlay(alignment: .top) { if let n = editor.playback.status { HStack(spacing: 6) { ProgressView().controlSize(.small); Text(n).font(.system(size: 12)) }.padding(.horizontal, 12).padding(.vertical, 7).background(Ink.raised, in: Capsule()).padding(.top, 14) } }
                             .overlay(alignment: .bottom) { if let t = editor.toast { ToastView(text: t).padding(.horizontal, 20).padding(.bottom, 24) } }
                         Transport(guides: $guides)
                     }.frame(minWidth: 320)
@@ -191,6 +191,7 @@ struct ExportView: View {
     @State private var began = Date()
     @State private var done: URL?
     @State private var error: String?
+    @State private var note = ""
     @State private var exporter: Exporter?
     @State private var poster: CGImage?
 
@@ -236,7 +237,7 @@ struct ExportView: View {
         VStack(alignment: .leading, spacing: 8) {
             ProgressView(value: v).tint(Ink.mark)
             let spent = Date().timeIntervalSince(began)
-            Text(v > 0.03 ? "\(Int(v * 100))%、残りおよそ \(Timecode.short(seconds: spent / v * (1 - v)))" : "準備しています").font(.system(size: 12).monospacedDigit()).foregroundStyle(Ink.dim)
+            Text(v > 0.03 ? "\(Int(v * 100))%、残りおよそ \(Timecode.short(seconds: spent / v * (1 - v)))" : (note.isEmpty ? "準備しています" : note)).font(.system(size: 12).monospacedDigit()).foregroundStyle(Ink.dim)
         }
     }
     private func finished(_ u: URL) -> some View {
@@ -249,12 +250,12 @@ struct ExportView: View {
         let panel = NSSavePanel(); panel.nameFieldStringValue = editor.project.name + "." + s.format.fileExtension; panel.allowedContentTypes = [UTType(filenameExtension: s.format.fileExtension) ?? .data]; panel.directoryURL = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
         guard let u = panel.ask() else { return }
         let e = Exporter(), p = editor.project, settings = s
-        exporter = e; error = nil; progress = 0; began = Date()
+        exporter = e; error = nil; progress = 0; note = ""; began = Date()
         // 書き出し中に Mac が眠らないようにする
         let awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "動画の書き出し")
         Task {
             defer { ProcessInfo.processInfo.endActivity(awake) }
-            do { try await e.run(p, settings, to: u) { v in Task { @MainActor in if progress != nil { progress = max(progress ?? 0, v) } } }; progress = nil; done = u }
+            do { try await e.run(p, settings, to: u, note: { s in Task { @MainActor in note = s } }) { v in Task { @MainActor in if progress != nil { progress = max(progress ?? 0, v) } } }; progress = nil; done = u }
             catch { progress = nil; self.error = error.localizedDescription }
         }
     }

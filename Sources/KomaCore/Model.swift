@@ -314,8 +314,61 @@ public struct EffectInstance: Identifiable, Codable, Equatable, Sendable {
     public var amount: Double
     public var speed: Double
     public var isEnabled = true
+    /// 強さの時間変化（クリップ先頭からのフレーム数）。無ければ amount のまま変わらない。
+    public var keyframes: [Keyframe]?
     public init(type: String, amount: Double = 0.5, speed: Double = 0.5) {
         self.type = type; self.amount = amount; self.speed = speed
+    }
+
+    public var isAnimated: Bool { !(keyframes ?? []).isEmpty }
+    /// いちばん強いところの値
+    public var peak: Double { keyframes?.map(\.value).max() ?? amount }
+    public func amount(atLocal frame: Double) -> Double { keyframes.flatMap { KeyframeMath.value($0, at: frame) } ?? amount }
+
+    public mutating func setKeyframe(at local: Int, value: Double, easing: Easing = .easeInOut) {
+        var keys = keyframes ?? []
+        if let i = keys.firstIndex(where: { $0.time == local }) { keys[i].value = value } else {
+            keys.append(Keyframe(time: local, value: value, easing: easing)); keys.sort { $0.time < $1.time }
+        }
+        keyframes = keys
+    }
+    /// 最後の1つを消したときは、その値のまま変わらない形に戻す
+    public mutating func removeKeyframe(at local: Int) {
+        guard let k = keyframes?.first(where: { $0.time == local }) else { return }
+        keyframes?.removeAll { $0.time == local }
+        if keyframes?.isEmpty == true { amount = k.value; keyframes = nil }
+    }
+
+    /// 変わり方のひな形を当てる。at は「一瞬だけ」の中心。
+    public mutating func shape(_ s: EffectShape, duration: Int, fps: Int, at local: Int) {
+        let top = peak > 0.01 ? peak : 0.5, last = max(1, duration - 1)
+        func key(_ t: Int, _ v: Double, _ e: Easing) -> Keyframe { Keyframe(time: t, value: v, easing: e) }
+        amount = top
+        let part = max(1, min(fps, last / 2))
+        switch s {
+        case .steady: keyframes = nil
+        case .grow: keyframes = [key(0, 0, .linear), key(last, top, .linear)]
+        case .shrink: keyframes = [key(0, top, .linear), key(last, 0, .linear)]
+        case .opening: keyframes = [key(0, top, .linear), key(part, 0, .easeInOut)]
+        case .closing: keyframes = [key(last - part, 0, .linear), key(last, top, .easeInOut)]
+        case .moment:
+            let c = local.clamped(to: 0...last), before = max(1, fps / 8), after = max(2, fps / 2)
+            keyframes = (c > 0 ? [key(max(0, c - before), 0, .linear)] : []) + [key(c, top, .easeOut)] + (c < last ? [key(min(last, c + after), 0, .easeOut)] : [])
+        }
+    }
+}
+
+public enum EffectShape: String, CaseIterable, Sendable {
+    case steady, grow, shrink, opening, closing, moment
+    public var label: String {
+        switch self {
+        case .steady: "ずっと同じ"
+        case .grow: "だんだん強く"
+        case .shrink: "だんだん弱く"
+        case .opening: "最初だけ"
+        case .closing: "最後だけ"
+        case .moment: "いまの位置で一瞬"
+        }
     }
 }
 
@@ -422,6 +475,15 @@ public struct AudioSpec: Codable, Equatable, Hashable, Sendable {
     public init() {}
 }
 
+/// 手ぶれ補正。ならし方は from…to 全体から決めるので、分けたクリップどうしでも絵がずれない。
+public struct Stabilization: Codable, Equatable, Hashable, Sendable {
+    public var strength: Double
+    /// 動きを調べる素材の範囲（秒）
+    public var from: Double
+    public var to: Double
+    public init(strength: Double = 0.5, from: Double, to: Double) { self.strength = strength; self.from = from; self.to = to }
+}
+
 public struct Clip: Identifiable, Codable, Equatable, Sendable {
     public var id = UUID()
     public var name = ""
@@ -436,6 +498,11 @@ public struct Clip: Identifiable, Codable, Equatable, Sendable {
     public var speed = 1.0
     public var speedCurve: SpeedCurve = .constant
     public var isReversed = false
+    /// sourceStart の1コマを、長さの間ずっと映す
+    public var isFrozen = false
+    /// 足りないコマを作って、遅くしてもなめらかに見せる
+    public var isSmooth = false
+    public var stabilization: Stabilization?
 
     // 配置
     public var fit: FitMode = .fill
@@ -488,6 +555,7 @@ public struct Clip: Identifiable, Codable, Equatable, Sendable {
 
     /// クリップ先頭からのフレーム数を素材の時刻（秒）に直す。逆再生でも順方向の時刻を返す。
     public func sourceTime(atLocal frame: Double, fps: Int) -> Double {
+        if isFrozen { return sourceStart }
         let length = Double(duration) / Double(fps) * speed
         guard duration > 0 else { return sourceStart }
         let u = frame / Double(duration)
@@ -496,7 +564,16 @@ public struct Clip: Identifiable, Codable, Equatable, Sendable {
         return sourceStart + length * (isReversed ? 1 - p : p)
     }
 
-    public func sourceLength(fps: Int) -> Double { Double(duration) / Double(fps) * speed }
+    public func sourceLength(fps: Int) -> Double { Double(duration) / Double(fps) * sourceRate }
+    /// 1秒の間に素材が何秒進むか。静止では進まない。
+    public var sourceRate: Double { isFrozen ? 0 : speed }
+
+    public var keyTimes: Set<Int> { Set(keyframes.values.flatMap { $0.map(\.time) } + effects.flatMap { ($0.keyframes ?? []).map(\.time) }) }
+    /// 強さの変化も含めた、すべてのキーフレームを書き換える
+    mutating func mapKeyframes(_ body: ([Keyframe]) -> [Keyframe]) {
+        keyframes = keyframes.mapValues(body)
+        for i in effects.indices { if let k = effects[i].keyframes { effects[i].keyframes = body(k) } }
+    }
 
     public func value(_ property: AnimProperty, atLocal frame: Double) -> Double {
         if let keys = keyframes[property.rawValue], let v = KeyframeMath.value(keys, at: frame) { return v }

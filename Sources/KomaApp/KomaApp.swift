@@ -143,6 +143,7 @@ struct KomaCommands: Commands {
         CommandMenu("クリップ") {
             Button("再生位置で分割") { editor.split() }.keyboardShortcut("b")
             Button("全トラックを分割") { editor.split(all: true) }.keyboardShortcut("b", modifiers: [.command, .shift])
+            Button("再生位置のコマで止める") { if editor.isOpen { editor.freeze() } }.keyboardShortcut("f", modifiers: [.command, .shift])
             Button("グループにする") { editor.group(true) }.keyboardShortcut("g")
             Button("グループを解く") { editor.group(false) }.keyboardShortcut("g", modifiers: [.command, .shift])
             Divider()

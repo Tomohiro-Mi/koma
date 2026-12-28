@@ -11,6 +11,7 @@ public struct BuiltTimeline: @unchecked Sendable {
     public let fps: Int
     let videoTracks: [UUID: CMPersistentTrackID]
     let blank: CMPersistentTrackID
+    let timings: [UUID: ClipTiming]
 
     public var time: CMTime { CMTime(value: CMTimeValue(duration), timescale: CMTimeScale(fps)) }
 
@@ -34,7 +35,7 @@ public struct BuiltTimeline: @unchecked Sendable {
         v.instructions = zip(edges, edges.dropFirst()).filter { $0 < $1 }.map { a, b in
             let ids = Set(spans.filter { $0.0.contains(a) }.map(\.1)).sorted()
             return KomaInstruction(CMTimeRange(start: CMTime(value: CMTimeValue(a), timescale: CMTimeScale(fps)), end: CMTime(value: CMTimeValue(b), timescale: CMTimeScale(fps))),
-                                   plan: plan, tracks: videoTracks, required: ids.isEmpty ? [blank] : ids)
+                                   plan: plan, tracks: videoTracks, timings: timings, required: ids.isEmpty ? [blank] : ids)
         }
         return AVVideoComposition(configuration: v)
     }
@@ -73,6 +74,8 @@ public enum CompositionBuilder {
                 guard let m = p.mediaItem(for: c), m.kind != .photo else { continue }
                 h.combine(c.id); h.combine(m.path); h.combine(c.start); h.combine(c.duration); h.combine(c.isEnabled)
                 h.combine(c.sourceStart); h.combine(c.speed); h.combine(c.speedCurve); h.combine(c.isReversed)
+                h.combine(c.isFrozen)
+                if m.kind == .video, let s = smoothing(c, m, RenderPlan.windows(t), p) { h.combine(s.key); h.combine(AssetStore.shared.entry(s.key) != nil) }
                 h.combine(m.hasAudio && !c.audio.isMuted)
                 h.combine(AssetStore.shared.entry(m.path) != nil)
                 if c.isReversed { h.combine(AssetStore.shared.entry(Reverser.key(m.path, reverseRange(c, m, RenderPlan.windows(t), p.fps))) != nil) }
@@ -97,6 +100,7 @@ public enum CompositionBuilder {
 
         var videoLanes: [Lane] = [], audioLanes: [Lane] = []
         var videoTracks: [UUID: CMPersistentTrackID] = [:]
+        var timings: [UUID: ClipTiming] = [:]
         var volumes: [Int: [GainPoint]] = [:]
         let ducks = duckRanges(project)
 
@@ -106,19 +110,26 @@ public enum CompositionBuilder {
                 guard let m = project.mediaItem(for: c), m.kind != .photo else { continue }
                 let r = visible(c, windows)
                 if m.kind == .video, t.kind == .video, !t.isHidden {
-                    var source = AssetStore.shared.entry(m.path), offset: Double? = nil
+                    var source = AssetStore.shared.entry(m.path)
+                    var map = SourceMap(frame: source?.frameDuration ?? 1 / 30)
                     if c.isReversed {
                         let rr = reverseRange(c, m, windows, fps)
-                        source = AssetStore.shared.entry(Reverser.key(m.path, rr)); offset = rr.upperBound
+                        source = AssetStore.shared.entry(Reverser.key(m.path, rr)); map.upper = rr.upperBound
+                    }
+                    if let s = smoothing(c, m, windows, project), let e = AssetStore.shared.entry(s.key) {
+                        source = e; map.base = s.range.lowerBound; map.steps = s.steps
                     }
                     if let s = source, let v = s.video {
                         let lane = Lane.pick(&videoLanes, r)
-                        videoLanes[lane].add(c.id, r, segments(c, r, fps: fps, url: s.asset.url, track: v.trackID, media: s.videoRange, frame: s.frameDuration, reversedFrom: offset, freeze: true))
+                        let spans = spans(c, r, fps: fps, media: s.videoRange, frame: s.frameDuration, map: map, isVideo: true)
+                        let start = s.videoRange.start.seconds
+                        timings[c.id] = ClipTiming(map: map, spans: spans.map { .init(from: $0.from, to: $0.to, a: $0.a - start, b: $0.b - start) })
+                        videoLanes[lane].add(c.id, r, segments(spans, fps: fps, url: s.asset.url, track: v.trackID))
                     }
                 }
                 if m.hasAudio, !c.audio.isMuted, !t.isMuted, !c.isReversed, let s = AssetStore.shared.entry(m.path), let a = s.audio {
                     let lane = Lane.pick(&audioLanes, r)
-                    audioLanes[lane].add(c.id, r, segments(c, r, fps: fps, url: s.asset.url, track: a.trackID, media: s.audioRange, frame: 0.02, reversedFrom: nil, freeze: false))
+                    audioLanes[lane].add(c.id, r, segments(spans(c, r, fps: fps, media: s.audioRange, frame: 0.02, map: SourceMap(), isVideo: false), fps: fps, url: s.asset.url, track: a.trackID))
                     volumes[lane, default: []] += gains(c, t, project, r, windows, ducks)
                 }
             }
@@ -142,7 +153,7 @@ public enum CompositionBuilder {
             inputs.append(p)
         }
         let mix = AVMutableAudioMix(); mix.inputParameters = inputs
-        return BuiltTimeline(composition: comp, audioMix: inputs.isEmpty ? nil : mix, duration: total, fps: fps, videoTracks: videoTracks, blank: blankID)
+        return BuiltTimeline(composition: comp, audioMix: inputs.isEmpty ? nil : mix, duration: total, fps: fps, videoTracks: videoTracks, blank: blankID, timings: timings)
     }
 
     /// 音量だけを作り直す（スライダー操作中に使う）
@@ -171,7 +182,7 @@ public enum CompositionBuilder {
         }
     }
 
-    private static func visible(_ c: Clip, _ windows: [RenderPlan.Window]) -> Range<Int> {
+    static func visible(_ c: Clip, _ windows: [RenderPlan.Window]) -> Range<Int> {
         var lo = c.start, hi = c.end
         for w in windows {
             if w.to.id == c.id { lo = min(lo, w.start) }
@@ -188,14 +199,40 @@ public enum CompositionBuilder {
         return lo...max(lo + 0.1, hi)
     }
 
+    /// コマの間を作る必要があれば、そのもとになるファイルと範囲、1コマをいくつに分けるか
+    static func smoothing(_ c: Clip, _ m: MediaItem, _ windows: [RenderPlan.Window], _ p: Project) -> (key: String, base: String, range: ClosedRange<Double>, steps: Int, limit: Int)? {
+        guard c.isSmooth, !c.isFrozen, m.kind == .video else { return nil }
+        // いちばん遅いところで、1コマにつき何枚ほしいか
+        let marks: [Double] = (0...40).map { c.speedCurve.progress(Double($0) / 40) }
+        let slow: Double = zip(marks, marks.dropFirst()).map { ($1 - $0) * 40 }.min() ?? 1
+        let rate: Double = m.fps > 1 ? m.fps : 30
+        let ratio: Double = Double(p.fps) / (rate * max(0.01, c.speed * slow))
+        guard ratio > 1.02 else { return nil }
+        // ちょうど割り切れない速さでは、細かめに作って進み方のむらを目立たなくする
+        let whole = ratio.rounded(), isEven = abs(ratio - whole) < 0.03 && c.speedCurve == .constant
+        let want: Double = isEven ? whole : ratio * 2
+        let steps: Int = [2, 3, 4, 5, 6, 8, 12].first { Double($0) >= want - 0.01 } ?? 12
+        let limit = min(p.settings.width, p.settings.height) > 1080 ? 3840 : 1920
+        let used = reverseRange(c, m, windows, p.fps)
+        guard c.isReversed else { return (Smoother.key(m.path, used, steps, limit), m.path, used, steps, limit) }
+        let base = Reverser.key(m.path, used), all = 0...(used.upperBound - used.lowerBound)
+        return (Smoother.key(base, all, steps, limit), base, all, steps, limit)
+    }
+
     /// 1クリップ分の素材と時間の対応。速度カーブは細かく区切り、素材が足りない端は最後のコマで止める。
-    private static func segments(_ c: Clip, _ r: Range<Int>, fps: Int, url: URL, track: CMPersistentTrackID, media: CMTimeRange, frame: Double,
-                                 reversedFrom: Double?, freeze: Bool) -> [AVCompositionTrackSegment] {
+    private static func spans(_ c: Clip, _ r: Range<Int>, fps: Int, media: CMTimeRange, frame: Double, map: SourceMap, isVideo: Bool) -> [ClipTiming.Span] {
         let begin = media.start.seconds, end = media.end.seconds
         guard end > begin else { return [] }
         func source(_ f: Int) -> Double {
             let s = c.sourceTime(atLocal: Double(f - c.start), fps: fps)
-            return begin + (reversedFrom.map { $0 - s } ?? s)
+            // 時刻の端数で1つ前のコマが映らないよう、ごくわずかに先を指す
+            return begin + map.file(s) + (isVideo ? 0.0004 : 0)
+        }
+        if c.isFrozen {
+            guard isVideo else { return [] }
+            // 次のコマにかからないよう、ごく短い区間を引き伸ばす
+            let s = source(c.start).clamped(to: begin...max(begin, end - 0.001))
+            return [.init(from: r.lowerBound, to: r.upperBound, a: s, b: s + 0.0001)]
         }
         var cuts: Set<Int> = [r.lowerBound, r.upperBound]
         for f in [c.start, c.end] where r.contains(f) { cuts.insert(f) }
@@ -208,15 +245,20 @@ public enum CompositionBuilder {
             if lo > r.lowerBound { cuts.insert(lo - 1) }
         }
         let edges = cuts.sorted()
-        let scale = CMTimeScale(fps)
         return zip(edges, edges.dropFirst()).compactMap { a, b in
-            let target = CMTimeRange(start: CMTime(value: CMTimeValue(a), timescale: scale), end: CMTime(value: CMTimeValue(b), timescale: scale))
             var s0 = source(a).clamped(to: begin...end), s1 = source(b).clamped(to: begin...end)
             if s1 - s0 < 0.0005 {
-                guard freeze else { return nil }
+                guard isVideo else { return nil }
                 s0 = min(s0, end - frame).clamped(to: begin...end); s1 = min(end, s0 + frame)
             }
-            return AVCompositionTrackSegment(url: url, trackID: track, sourceTimeRange: CMTimeRange(start: CMTime(seconds: s0, preferredTimescale: 90000), end: CMTime(seconds: s1, preferredTimescale: 90000)), targetTimeRange: target)
+            return .init(from: a, to: b, a: s0, b: s1)
+        }
+    }
+    private static func segments(_ spans: [ClipTiming.Span], fps: Int, url: URL, track: CMPersistentTrackID) -> [AVCompositionTrackSegment] {
+        let scale = CMTimeScale(fps)
+        return spans.map { s in
+            AVCompositionTrackSegment(url: url, trackID: track, sourceTimeRange: CMTimeRange(start: CMTime(seconds: s.a, preferredTimescale: 90000), end: CMTime(seconds: s.b, preferredTimescale: 90000)),
+                                      targetTimeRange: CMTimeRange(start: CMTime(value: CMTimeValue(s.from), timescale: scale), end: CMTime(value: CMTimeValue(s.to), timescale: scale)))
         }
     }
 
@@ -284,8 +326,9 @@ final class KomaInstruction: NSObject, AVVideoCompositionInstructionProtocol, @u
     let passthroughTrackID = kCMPersistentTrackID_Invalid
     let plan: RenderPlan
     let tracks: [UUID: CMPersistentTrackID]
-    init(_ range: CMTimeRange, plan: RenderPlan, tracks: [UUID: CMPersistentTrackID], required: [CMPersistentTrackID]) {
-        timeRange = range; self.plan = plan; self.tracks = tracks; requiredSourceTrackIDs = required.map { NSNumber(value: $0) }
+    let timings: [UUID: ClipTiming]
+    init(_ range: CMTimeRange, plan: RenderPlan, tracks: [UUID: CMPersistentTrackID], timings: [UUID: ClipTiming], required: [CMPersistentTrackID]) {
+        timeRange = range; self.plan = plan; self.tracks = tracks; self.timings = timings; requiredSourceTrackIDs = required.map { NSNumber(value: $0) }
     }
 }
 
@@ -324,7 +367,9 @@ final class KomaCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                 let frame = abs(raw - raw.rounded()) < 0.001 ? raw.rounded() : raw
                 let image = FrameRenderer.shared.render(job.plan, frame: frame, size: size) { clip in
                     guard let id = job.tracks[clip.id] else { return nil }
-                    return request.sourceFrame(byTrackID: id).map { CIImage(cvPixelBuffer: $0) } ?? CIImage(color: .black).cropped(to: CGRect(origin: .zero, size: size))
+                    guard let image = request.sourceFrame(byTrackID: id).map({ CIImage(cvPixelBuffer: $0) }) else { return CIImage(color: .black).cropped(to: CGRect(origin: .zero, size: size)) }
+                    guard clip.stabilization != nil, let item = clip.mediaID.flatMap({ job.plan.media[$0] }) else { return image }
+                    return Refiner.stabilize(image, clip, item, job.plan.project.fps, job.timings[clip.id], frame: frame)
                 }
                 FrameRenderer.shared.prefetch(job.plan, from: frame, seconds: 1.5, size: size)
                 let target = CIRenderDestination(pixelBuffer: out)
@@ -395,22 +440,14 @@ enum Reverser {
     }
 
     private static func make(_ e: AssetStore.Entry, _ track: AVAssetTrack, _ size: CGSize, _ r: ClosedRange<Double>, _ out: URL) throws {
-        let color: [String: Any] = [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2, AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2, AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2]
-        let writer = try AVAssetWriter(outputURL: out, fileType: .mov)
-        let rate = 1 / e.frameDuration
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height), AVVideoColorPropertiesKey: color,
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: Int(size.width * size.height * rate * 0.22), AVVideoMaxKeyFrameIntervalKey: 15],
-        ])
-        writer.add(input); writer.startWriting(); writer.startSession(atSourceTime: .zero)
+        let sink = try FrameSink(out, size: size, bitRate: size.width * size.height / e.frameDuration * 0.22)
         let step = 0.8
         var hi = r.upperBound
-        var last = CMTime(value: -1, timescale: 600)
         let origin = e.videoRange.start.seconds
         while hi > r.lowerBound + 0.0001 {
             let lo = max(r.lowerBound, hi - step)
             let reader = try AVAssetReader(asset: e.asset)
-            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, AVVideoColorPropertiesKey: color])
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, AVVideoColorPropertiesKey: FrameSink.color])
             output.alwaysCopiesSampleData = false
             reader.add(output)
             reader.timeRange = CMTimeRange(start: CMTime(seconds: origin + lo, preferredTimescale: 90000), end: CMTime(seconds: origin + hi, preferredTimescale: 90000))
@@ -421,24 +458,11 @@ enum Reverser {
                 if t >= lo - 0.0001, t < hi - 0.0001, let b = s.imageBuffer { frames.append((t, b)) }
             }
             for (t, b) in frames.reversed() {
-                while !input.isReadyForMoreMediaData { usleep(800) }
                 // 逆向きにすると、コマは「次のコマが始まるまで」の側に表示時刻が来る
-                var at = CMTime(seconds: max(0, r.upperBound - t - e.frameDuration), preferredTimescale: 90000)
-                if at <= last { at = last + CMTime(value: 1, timescale: 90000) }
-                var info = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: at, decodeTimeStamp: .invalid)
-                var format: CMVideoFormatDescription?
-                CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: b, formatDescriptionOut: &format)
-                var sample: CMSampleBuffer?
-                if let format { CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: b, formatDescription: format, sampleTiming: &info, sampleBufferOut: &sample) }
-                if let sample { input.append(sample); last = at }
+                try sink.append(b, at: r.upperBound - t - e.frameDuration)
             }
             hi = lo
         }
-        input.markAsFinished()
-        writer.endSession(atSourceTime: CMTime(seconds: r.upperBound - r.lowerBound, preferredTimescale: 90000))
-        let done = DispatchSemaphore(value: 0)
-        writer.finishWriting { done.signal() }
-        done.wait()
-        if writer.status != .completed { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+        try sink.finish(r.upperBound - r.lowerBound)
     }
 }

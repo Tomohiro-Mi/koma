@@ -10,7 +10,10 @@ import SwiftUI
     private(set) var isPlaying = false
     private(set) var frame = 0
     /// 時間のかかる準備をしているときの説明
-    private(set) var note: String?
+    private var note: String?
+    /// 映しながら裏で進めている準備の説明
+    private var refining: String?
+    var status: String? { note ?? refining }
     var isLooping = false
     var quality = Quality.saved { didSet { UserDefaults.standard.set(quality.rawValue, forKey: "previewQuality"); shownLook = nil; if let p = project { show(p) } } }
 
@@ -28,6 +31,7 @@ import SwiftUI
     @ObservationIgnored private var target: Int?
     @ObservationIgnored private var isSeeking = false
     @ObservationIgnored private var observer: Any?
+    @ObservationIgnored private var refiner: (task: Task<Void, Never>, needs: Set<String>, token: UUID)?
     /// 組み立て直しの間に再生位置が動かないようにする
     @ObservationIgnored private var isSwapping = false
 
@@ -45,7 +49,7 @@ import SwiftUI
 
     var duration: Int { project?.duration ?? 0 }
     /// 頼まれた内容をすべて映し終えたか
-    var isSettled: Bool { worker == nil && !isSeeking && target == nil }
+    var isSettled: Bool { worker == nil && refiner == nil && !isSeeking && target == nil }
 
     private func tick(_ t: CMTime) {
         guard isPlaying, !isSwapping, !isSeeking, let p = project, t.isNumeric else { return }
@@ -83,7 +87,7 @@ import SwiftUI
 
     // MARK: 反映
 
-    func close() { pause(); worker?.cancel(); worker = nil; pending = nil; project = nil; built = nil; structure = nil; shownLook = nil; player.replaceCurrentItem(with: nil); frame = 0; note = nil }
+    func close() { pause(); refiner?.task.cancel(); refiner = nil; refining = nil; worker?.cancel(); worker = nil; pending = nil; project = nil; built = nil; structure = nil; shownLook = nil; player.replaceCurrentItem(with: nil); frame = 0; note = nil }
 
     /// 続けて呼ばれても、いちばん新しい内容だけを反映する
     func show(_ p: Project) {
@@ -93,10 +97,29 @@ import SwiftUI
             while let self, let next = self.pending, !Task.isCancelled {
                 self.pending = nil
                 await self.apply(next)
+                self.refine(next)
                 try? await Task.sleep(for: .milliseconds(30))
             }
             self?.worker = nil
         }
+    }
+
+    /// なめらかなスローと手ぶれ補正は、そのまま映しながら裏で用意し、できたら映し直す
+    private func refine(_ p: Project) {
+        let needs = Refiner.signature(p)
+        if let r = refiner { if !needs.isEmpty, needs.isSubset(of: r.needs) { return }; r.task.cancel(); refiner = nil; refining = nil }
+        guard !needs.isEmpty else { return }
+        let token = UUID()
+        let task = Task { [weak self] in
+            // つまみを動かしている間は始めない
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled else { return }
+            await Refiner.run(p) { s in Task { @MainActor in if self?.refiner?.token == token { self?.refining = s } } }
+            guard let self, self.refiner?.token == token else { return }
+            self.refiner = nil; self.refining = nil; self.shownLook = nil
+            if let now = self.project { self.show(now) }
+        }
+        refiner = (task, needs, token)
     }
 
     private var renderSize: CGSize {

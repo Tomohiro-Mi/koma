@@ -191,7 +191,10 @@ final class TimelineNSView: NSView {
             if case .placeholder(let s) = c.content { name = "空き枠 " + s }
             var notes: [String] = []
             if abs(c.speed - 1) > 0.005 { notes.append(String(format: "%g倍", (c.speed * 100).rounded() / 100)) }
+            if c.isFrozen { notes.append("静止") }
             if c.isReversed { notes.append("逆再生") }
+            if c.isSmooth { notes.append("なめらか") }
+            if c.stabilization != nil, r.height > 60 { notes.append("手ぶれ補正") }
             if let f = Filters.preset(c.filterID), r.height > 60 { notes.append(f.label) }
             if let f = Films.stock(c.film?.stock), r.height > 60 { notes.append(f.label) }
             let label = NSMutableAttributedString(string: name, attributes: Self.small)
@@ -204,7 +207,7 @@ final class TimelineNSView: NSView {
             }
         }
         if isOn {
-            for times in Set(c.keyframes.values.flatMap { $0.map(\.time) }) {
+            for times in c.keyTimes {
                 let k = x(c.start + times), d = 3.5
                 let p = NSBezierPath(); p.move(to: CGPoint(x: k, y: b.maxY - 11 - d)); p.line(to: CGPoint(x: k + d, y: b.maxY - 11)); p.line(to: CGPoint(x: k, y: b.maxY - 11 + d)); p.line(to: CGPoint(x: k - d, y: b.maxY - 11)); p.close()
                 NSColor(hex: 0xFFB224).setFill(); p.fill()
@@ -627,6 +630,7 @@ final class TimelineNSView: NSView {
             if !selection.contains(id) { editor.selection = project.expandingGroups([id]) }
             let c = project.clip(id), m = c.flatMap { project.mediaItem(for: $0) }
             add("再生位置で分割") { [editor] in editor.split() }
+            if m?.kind == .video, c?.isFrozen == false { add("再生位置のコマで止める") { [editor] in editor.freeze() } }
             add("複製") { [editor] in editor.duplicate() }
             add("コピー") { [editor] in editor.copy() }
             add("見た目を貼り付け", enabled: editor.canPasteStyle) { [editor] in editor.pasteStyle() }

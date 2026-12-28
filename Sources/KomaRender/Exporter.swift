@@ -72,14 +72,20 @@ public enum ExportError: LocalizedError {
 public final class Exporter: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
+    private var preparing: Task<Void, Never>?
     public init() {}
-    public func cancel() { lock.lock(); stopped = true; lock.unlock() }
+    public func cancel() { lock.lock(); stopped = true; let p = preparing; lock.unlock(); p?.cancel() }
     private var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
 
     /// 途中で失敗しても、書き出し先に作りかけのファイルを残さない
-    public func run(_ project: Project, _ settings: ExportSettings, to url: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
+    public func run(_ project: Project, _ settings: ExportSettings, to url: URL, note: (@Sendable (String) -> Void)? = nil, progress: @escaping @Sendable (Double) -> Void) async throws {
         guard project.duration > 0 else { throw ExportError.empty }
-        await CompositionBuilder.prepare(project)
+        await CompositionBuilder.prepare(project, progress: note)
+        let refining = Task { if settings.format != .audio { await Refiner.run(project, progress: note) } }
+        lock.withLock { preparing = refining }
+        await withTaskCancellationHandler { await refining.value } onCancel: { cancel() }
+        if isStopped { throw ExportError.cancelled }
+        note?("")
         let built = CompositionBuilder.build(project)
         let plan = RenderPlan(project)
         let temp = CacheFolder.folder("export").appendingPathComponent(UUID().uuidString + "." + settings.format.fileExtension)
@@ -249,6 +255,7 @@ public final class Exporter: @unchecked Sendable {
         for i in silent.tracks.indices where silent.tracks[i].kind == .audio { silent.tracks[i].clips = [] }
         let project = frame < silent.duration ? silent : project
         await CompositionBuilder.prepare(project)
+        await Refiner.run(project, near: frame)
         let built = CompositionBuilder.build(project), size = size ?? project.settings.size
         let g = AVAssetImageGenerator(asset: built.composition)
         g.videoComposition = built.videoComposition(RenderPlan(project), size: size)

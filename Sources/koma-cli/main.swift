@@ -138,6 +138,7 @@ case "frames":
     let n = option("count").flatMap(Int.init) ?? 24, k = 300 / Double(max(p.settings.width, p.settings.height))
     let size = CGSize(width: (Double(p.settings.width) * k).rounded(), height: (Double(p.settings.height) * k).rounded())
     await CompositionBuilder.prepare(p)
+    await Refiner.run(p)
     let built = CompositionBuilder.build(p)
     let g = AVAssetImageGenerator(asset: built.composition)
     g.videoComposition = built.videoComposition(RenderPlan(p), size: CGSize(width: size.width * 2, height: size.height * 2))

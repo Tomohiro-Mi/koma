@@ -380,7 +380,7 @@ import SwiftUI
     }
     func jumpKeyframe(_ direction: Int) {
         guard let c = single else { return }
-        let times = Set(c.keyframes.values.flatMap { $0.map { $0.time + c.start } }).sorted()
+        let times = c.keyTimes.map { $0 + c.start }.sorted()
         if let t = direction > 0 ? times.first(where: { $0 > playhead }) : times.last(where: { $0 < playhead }) { playback.seek(t) }
     }
 
@@ -395,6 +395,22 @@ import SwiftUI
         var made: Set<UUID> = []
         edit("分割") { p in for id in hit { if let n = p.split(id, at: at) { made.insert(n) } } }
         selection = made
+    }
+    /// 再生位置のコマで絵を止める
+    func freeze() {
+        let at = playhead
+        let chosen = selectedClips.filter { $0.range.contains(at) } + (project.mainTrack?.clip(at: at).map { [$0] } ?? [])
+        guard let c = chosen.first(where: { project.mediaItem(for: $0)?.kind == .video }) else { toast = "止めたいコマに再生位置を合わせてください。動画のクリップで使えます"; return }
+        guard !c.isFrozen else { toast = "ここはもう静止しています。長さは端を動かして変えられます"; return }
+        var made: UUID?
+        edit("静止") { made = $0.freeze(c.id, at: at) }
+        guard let made else { toast = "このトラックは鍵がかかっています"; return }
+        selection = [made]
+        toast = "このコマで 2 秒止めました。長さは端を動かして変えられます"
+    }
+    func setStabilized(_ on: Bool) {
+        let fps = project.fps
+        change("手ぶれ補正", merging: false) { c in c.stabilization = on ? c.stabilization ?? Stabilization(from: c.sourceStart, to: c.sourceStart + c.sourceLength(fps: fps)) : nil }
     }
     func deleteSelection(ripple: Bool = false) {
         if let t = pickedTransition { edit("切り替えの削除") { $0.update(t) { $0.transition = nil } }; pickedTransition = nil; return }

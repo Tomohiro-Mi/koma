@@ -164,13 +164,16 @@ struct ClipInspector: View {
                     if !many, case .overlay(let o) = c.content { OverlaySection(spec: o) }
                     if !many, case .background(let b) = c.content { Group2("背景") { BackgroundEditor(spec: Binding(get: { b }, set: { v in editor.change("背景") { $0.content = .background(v) } })) } }
                     if case .adjustment = c.content {} else { PlaceSection(c: c) }
+                    let isTimed = clips.contains { (editor.project.mediaItem(for: $0)?.kind ?? .photo) != .photo }
+                    if isTimed { TimeSection(c: c) }
                     if hasPicture { FrameSection(c: c); MotionSection(c: c) }
                     AnimationSection(isTitle: c.isTitle)
-                    if clips.contains(where: { $0.mediaID != nil }) { TimeSection(c: c) } else if !many { LengthSection() }
+                    if !isTimed, clips.contains(where: { $0.mediaID != nil }) { TimeSection(c: c) } else if !isTimed, !many { LengthSection() }
                     if many { Group2("まとめて整える") { QuickTools() } }
                 case .color: ColorSection(c: c)
                 case .effect:
                     EffectSection()
+                    StabilizeSection(c: c)
                     if hasPicture { CutoutSection(c: c) }
                 case .sound: AudioSection(c: c)
                 }
@@ -477,16 +480,41 @@ struct TimeSection: View {
     let c: Clip
     @Environment(Editor.self) private var editor
     var body: some View {
-        let timed = editor.selectedClips.contains { (editor.project.mediaItem(for: $0)?.kind ?? .photo) != .photo }
-        Group2("時間", isChanged: c.speed != 1 || c.speedCurve != .constant || c.isReversed) {
+        let kinds = editor.selectedClips.map { editor.project.mediaItem(for: $0)?.kind ?? .photo }
+        let isVideo = editor.project.mediaItem(for: c)?.kind == .video && !editor.isAudioSelected
+        Group2("時間", isChanged: c.speed != 1 || c.speedCurve != .constant || c.isReversed || c.isSmooth) {
             VStack(alignment: .leading, spacing: 7) {
                 LengthRow()
-                if timed {
+                if c.isFrozen { Text("1コマを止めて映しています").font(.system(size: 11)).foregroundStyle(Ink.dim) }
+                else if kinds.contains(where: { $0 != .photo }) {
                     ValueRow(label: "速さ", value: Binding(get: { c.speed }, set: { v in let ids = editor.selection; editor.edit("速さ", merging: true) { p in for id in ids { p.setSpeed(id, v) } } }), range: 0.1...8, initial: 1, style: .times)
                     Chips(options: [0.25, 0.5, 1, 1.5, 2, 4].map { ($0, String(format: "%g倍", $0)) }, selected: c.speed) { v in let ids = editor.selection; editor.edit("速さ") { p in for id in ids { p.setSpeed(id, v) } } }
                     Text("速さの変化").font(.system(size: 12)).foregroundStyle(Ink.dim)
                     Chips(options: SpeedCurve.allCases.map { ($0, $0.label) }, selected: c.speedCurve) { v in editor.change("速さの変化", merging: false) { $0.speedCurve = v } }
-                    if editor.project.mediaItem(for: c)?.kind == .video { Toggle("逆再生（音は消えます）", isOn: editor.bind("逆再生", \.isReversed, false)).toggleStyle(.checkbox).font(.system(size: 12)) }
+                    if isVideo {
+                        Toggle("足りないコマを作ってなめらかに", isOn: editor.bind("なめらかなスロー", \.isSmooth, false)).toggleStyle(.checkbox).font(.system(size: 12))
+                        if c.isSmooth, !Refiner.lacksFrames(c, editor.project) { Text("いまの速さではコマが足りています").font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true) }
+                        Toggle("逆再生（音は消えます）", isOn: editor.bind("逆再生", \.isReversed, false)).toggleStyle(.checkbox).font(.system(size: 12))
+                        if editor.single != nil { Button("再生位置のコマで止める") { editor.freeze() }.buttonStyle(QuietButton(wide: true)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct StabilizeSection: View {
+    let c: Clip
+    @Environment(Editor.self) private var editor
+    var body: some View {
+        if editor.project.mediaItem(for: c)?.kind == .video {
+            Group2("手ぶれ補正", isChanged: c.stabilization != nil) {
+                VStack(alignment: .leading, spacing: 7) {
+                    Toggle("手ぶれを抑える", isOn: Binding(get: { c.stabilization != nil }, set: { editor.setStabilized($0) })).toggleStyle(.checkbox).font(.system(size: 12))
+                    if c.stabilization != nil {
+                        ValueRow(label: "強さ", value: Binding(get: { editor.selectedClips.first?.stabilization?.strength ?? 0.5 }, set: { v in editor.change("手ぶれ補正の強さ") { $0.stabilization?.strength = v } }), range: 0.05...1, initial: 0.5)
+                        Text("端が見えないよう、絵を少し拡大します。強くするほど大きくなります").font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
         }
@@ -579,13 +607,39 @@ struct EffectSection: View {
                             IconButton(symbol: "chevron.up", name: "先にかける", size: 10, isEnabled: list.first?.id != e.id) { editor.change("エフェクトの順番", merging: false) { c in if let i = c.effects.firstIndex(where: { $0.type == e.type }), i > 0 { c.effects.swapAt(i, i - 1) } } }
                             IconButton(symbol: "trash", name: "このエフェクトを外す", size: 10) { editor.change("エフェクトを外す", merging: false) { $0.effects.removeAll { $0.type == e.type } } }
                         }
-                        ValueRow(label: "強さ", value: bind(e, \.amount), range: 0...1, initial: Catalog.effect(e.type)?.value ?? 0.5)
+                        ValueRow(label: "強さ", value: amount(e), range: 0...1, initial: Catalog.effect(e.type)?.value ?? 0.5, key: key(e))
                         ValueRow(label: "速さ・細かさ", value: bind(e, \.speed), range: 0...1, initial: 0.5)
+                        HStack(spacing: 6) {
+                            Text("変わり方").font(.system(size: 12)).foregroundStyle(e.isAnimated ? Ink.text : Ink.dim).frame(width: 74, alignment: .leading)
+                            Menu(e.isAnimated ? "時間で変わる" : EffectShape.steady.label) {
+                                ForEach(EffectShape.allCases, id: \.self) { s in Button(s.label) { shape(e, s) } }
+                            }.menuStyle(.button).controlSize(.small).font(.system(size: 12)).accessibilityLabel("強さの変わり方")
+                            Spacer(minLength: 0)
+                        }.frame(height: 24)
                     }
                 }
                 Button("エフェクトを足す") { editor.tab = .effects }.buttonStyle(QuietButton(wide: true))
             }
         }
+    }
+    private func each(_ e: EffectInstance, _ name: String, merging: Bool, _ body: @escaping (inout EffectInstance, Clip, Int) -> Void) {
+        let at = editor.playhead
+        editor.change(name, merging: merging) { c in if let i = c.effects.firstIndex(where: { $0.type == e.type }) { body(&c.effects[i], c, min(max(0, at - c.start), c.duration)) } }
+    }
+    private var local: Int { guard let c = editor.selectedClips.first else { return 0 }; return min(max(0, editor.playhead - c.start), c.duration) }
+    /// 時間で変わるときは、いまの位置の値を変える
+    private func amount(_ e: EffectInstance) -> Binding<Double> {
+        Binding(get: { (editor.selectedClips.first?.effects.first { $0.id == e.id } ?? e).amount(atLocal: Double(local)) },
+                set: { v in each(e, "エフェクトの調整", merging: true) { x, _, l in if x.isAnimated { x.setKeyframe(at: l, value: v) } else { x.amount = v } } })
+    }
+    private func key(_ e: EffectInstance) -> ValueRow.KeyState? {
+        guard editor.single != nil else { return nil }
+        let here = e.keyframes?.contains { $0.time == local } ?? false
+        return .init(isOn: e.isAnimated, isHere: here) { each(e, "キーフレーム", merging: false) { x, _, l in if here { x.removeKeyframe(at: l) } else { x.setKeyframe(at: l, value: x.amount(atLocal: Double(l))) } } }
+    }
+    private func shape(_ e: EffectInstance, _ s: EffectShape) {
+        let fps = editor.project.fps
+        each(e, "エフェクトの変わり方", merging: false) { x, c, l in x.shape(s, duration: c.duration, fps: fps, at: l) }
     }
     private func bind<T>(_ e: EffectInstance, _ p: WritableKeyPath<EffectInstance, T>) -> Binding<T> { Binding(get: { editor.selectedClips.first?.effects.first { $0.id == e.id }?[keyPath: p] ?? e[keyPath: p] }, set: { v in editor.change("エフェクトの調整") { c in if let i = c.effects.firstIndex(where: { $0.type == e.type }) { c.effects[i][keyPath: p] = v } } }) }
 }

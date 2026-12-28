@@ -315,7 +315,16 @@ public final class FrameRenderer: @unchecked Sendable {
             let isCard = isShape || clip.cornerRadius > 0 || clip.borderWidth > 0 || clip.removesBackground
             image = film(image, f, time: t, size: size, isCard: isCard)
         }
-        for e in clip.effects where e.isEnabled { image = effect(e, image, plan: plan, time: t, size: size) }
+        for e in clip.effects where e.isEnabled {
+            guard e.isAnimated else { image = effect(e, image, plan: plan, time: t, size: size); continue }
+            var now = e
+            now.amount = e.amount(atLocal: frame - Double(clip.start))
+            guard now.amount > 0.001 else { continue }
+            let changed = effect(now, image, plan: plan, time: t, size: size)
+            // 強さ 0 でも絵が変わるエフェクトがあるので、弱いところでは元の絵に溶け込ませる
+            let w = (now.amount / 0.12).clamped(to: 0...1)
+            image = w >= 0.999 ? changed : image.cropped(to: canvas).applyingFilter("CIDissolveTransition", parameters: ["inputTargetImage": changed, "inputTime": w])
+        }
         if clip.mask.shape != .none, let k = Kernels.kernel("shapeMask") as? CIColorKernel {
             let m = clip.mask
             let index = Double(MaskSpec.Shape.allCases.firstIndex(of: m.shape) ?? 1)
