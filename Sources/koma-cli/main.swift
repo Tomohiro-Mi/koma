@@ -107,6 +107,17 @@ case "render":
     do { try await Exporter().run(p, s, to: URL(fileURLWithPath: out)) { _ in } } catch { fail("\(error.localizedDescription)") }
     let spent = Date().timeIntervalSince(begin), length = p.seconds(s.range?.count ?? p.duration)
     print(out, String(format: "長さ %.1f 秒 / 所要 %.1f 秒（実時間の %.1f 倍速）", length, spent, length / spent))
+case "match":
+    // koma-cli match <file.koma> --out 保存先.koma [--to クリップ名] — 色のばらつきをそろえる
+    guard arguments.count > 1, var p = try? ProjectFile.load(URL(fileURLWithPath: arguments[1])) else { fail("開けません") }
+    let model = option("to").flatMap { name in p.mainTrack?.clips.first { $0.name == name }?.id }
+    if let name = option("to"), model == nil { fail("「\(name)」という名前のクリップがありません") }
+    let begin = Date(), found = await ColorSampler.match(p, reference: model)
+    for (id, m) in found { p.update(id) { $0.colorMatch = m.isNegligible ? nil : m } }
+    for c in p.mainTrack?.clips ?? [] { if let m = c.colorMatch { print(c.name, String(format: "明るさ %+.2f コントラスト %+.2f 鮮やかさ %+.2f あたたかさ %+.2f 緑〜桃 %+.2f", m.exposure, m.contrast, m.saturation, m.temperature, m.tint)) } }
+    let out = option("out") ?? arguments[1]
+    do { try ProjectFile.save(p, to: URL(fileURLWithPath: out)) } catch { fail("\(error)") }
+    print(out, String(format: "%d クリップを調べて %.1f 秒", found.count, Date().timeIntervalSince(begin)))
 case "frames":
     // koma-cli frames <file.koma> --out 一覧.png [--count 24]
     guard arguments.count > 1, let p = try? ProjectFile.load(URL(fileURLWithPath: arguments[1])) else { fail("開けません") }

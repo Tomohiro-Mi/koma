@@ -298,7 +298,7 @@ struct FilterShelf: View {
         let p = NSOpenPanel(); p.allowedContentTypes = [.init(filenameExtension: "cube") ?? .data]; p.message = "色の変換表（.cube）を選びます"
         guard let u = p.ask() else { return }
         guard LUTStore.shared.table(u.path) != nil else { editor.toast = "この LUT は読み込めません。3D 形式の .cube を選んでください"; return }
-        editor.change("LUT", merging: false) { $0.lutPath = u.path; $0.lutAmount = 1 }
+        editor.change("LUT", merging: false) { $0.lutPath = u.path; $0.lutAmount = 1 }; editor.panel = .color
     }
 }
 

@@ -305,9 +305,7 @@ public final class FrameRenderer: @unchecked Sendable {
         var image = input
         let canvas = CGRect(origin: .zero, size: size)
         let t = frame / Double(plan.project.fps)
-        var color = clip.color
-        if let f = Filters.preset(clip.filterID) { color = color.adding(f.color, amount: clip.filterAmount) }
-        image = grade(image, color, time: t, size: size)
+        image = grade(image, clip.look(), time: t, size: size)
         if let path = clip.lutPath, clip.lutAmount > 0, let table = LUTStore.shared.table(path) {
             let cube = CIFilter.colorCubeWithColorSpace()
             cube.inputImage = image; cube.cubeDimension = Float(table.size); cube.cubeData = table.data; cube.colorSpace = ColorSpaces.srgb
@@ -326,15 +324,30 @@ public final class FrameRenderer: @unchecked Sendable {
         return image
     }
 
+    private func curve(_ image: CIImage, _ curves: ToneCurves) -> CIImage {
+        let f = CIFilter.colorCurves()
+        f.inputImage = image; f.colorSpace = ColorSpaces.srgb; f.curvesDomain = CIVector(x: 0, y: 1)
+        f.curvesData = curves.table().flatMap { [$0.x, $0.y, $0.z] }.withUnsafeBufferPointer { Data(buffer: $0) }
+        return f.outputImage ?? image
+    }
+
     public func grade(_ input: CIImage, _ c: ColorAdjust, time: Double, size: CGSize) -> CIImage {
         guard !c.isIdentity else { return input }
         var image = input
         let v = CIVector.init(x:y:z:w:)
+        // カーブか色ごとの調整があるときは、仕上げ（色相と色あせ）をそのあとへ回す
+        let isPlain = c.curves.isIdentity && c.bands.isIdentity
         if let k = Kernels.kernel("grade") as? CIColorKernel {
             image = k.apply(extent: image.extent, arguments: [
-                image, v(c.exposure, c.contrast, c.saturation, c.vibrance), v(c.temperature, c.tint, c.highlights, c.shadows), v(c.fade, c.hue, 0, 0),
+                image, v(c.exposure, c.contrast, c.saturation, c.vibrance), v(c.temperature, c.tint, c.highlights, c.shadows), isPlain ? v(c.fade, c.hue, 0, 0) : v(0, 0, 0, 0),
                 CIVector(x: c.liftR, y: c.liftG, z: c.liftB), CIVector(x: c.gammaR, y: c.gammaG, z: c.gammaB), CIVector(x: c.gainR, y: c.gainG, z: c.gainB),
             ]) ?? image
+        }
+        if !c.curves.isIdentity { image = curve(image, c.curves) }
+        if !isPlain, !c.bands.isIdentity || c.fade != 0 || c.hue != 0, let k = Kernels.kernel("bands") as? CIColorKernel {
+            let s = ColorBand.allCases.map { c.bands[$0] }
+            let halves = [s.map(\.hue), s.map(\.saturation), s.map(\.lightness)].flatMap { [v($0[0], $0[1], $0[2], $0[3]), v($0[4], $0[5], $0[6], $0[7])] }
+            image = k.apply(extent: image.extent, arguments: [image] + halves + [c.hue, c.fade]) ?? image
         }
         let unit = min(size.width, size.height)
         if c.sharpen > 0.001 { image = image.applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": c.sharpen * 1.2, "inputRadius": max(0.6, unit / 700)]) }

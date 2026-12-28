@@ -91,6 +91,10 @@ enum Kernels {
       return v;
     }
     static inline float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+    // 灰色の軸を中心に色を回す
+    static inline float3 turn(float3 c, float a) { float3 k = float3(0.57735); return c * cos(a) + cross(k, c) * sin(a) + k * dot(k, c) * (1.0 - cos(a)); }
+    // 色の調整の仕上げ（色相の回転と色あせ）
+    static inline float3 ending(float3 c, float hue, float fade) { if (hue != 0.0) c = turn(c, hue * 3.14159265); return c * (1.0 - fade * 0.42) + fade * 0.3; }
     static inline float2 rot(float2 p, float a) { float s = sin(a), c = cos(a); return float2(c * p.x - s * p.y, s * p.x + c * p.y); }
     static inline float ease(float t) { t = clamp(t, 0.0, 1.0); return t < 0.5 ? 4.0*t*t*t : 1.0 - pow(-2.0*t + 2.0, 3.0) / 2.0; }
     static inline float outBack(float t) { t = clamp(t, 0.0, 1.0); float c = 1.70158; return 1.0 + (c + 1.0) * pow(t - 1.0, 3.0) + c * pow(t - 1.0, 2.0); }
@@ -151,11 +155,35 @@ enum Kernels {
       // 影・中間・光の色（彩度のあとに乗せ、モノクロにも色味を付けられるようにする）
       c = c * (1.0 + gain * 0.8) + lift * 0.6 * (1.0 - clamp(c, 0.0, 1.0));
       c = pow(max(c, 0.0), 1.0 / max(float3(0.2), 1.0 + gam * 0.8));
-      if (p2.y != 0.0) {
-        float a = p2.y * 3.14159265; float3 kv = float3(0.57735); c = c * cos(a) + cross(kv, c) * sin(a) + kv * dot(kv, c) * (1.0 - cos(a));
+      return float4(clamp(ending(c, p2.y, p2.x), 0.0, 1.0) * s.a, s.a);
+    }
+    // 特定の色だけの調整。トーンカーブのあとにかけ、色相の回転と色あせもここで済ませる。
+    [[stitchable]] float4 bands(coreimage::sample_t s, float4 h0, float4 h1, float4 s0, float4 s1, float4 l0, float4 l1, float hue, float fade) {
+      if (s.a <= 0.0) return s;
+      float3 c = clamp(s.rgb / s.a, 0.0, 1.0);
+      const float at[9] = { 0.0, 28.0, 55.0, 110.0, 180.0, 220.0, 270.0, 322.0, 360.0 };
+      const float hs[8] = { h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w };
+      const float ss[8] = { s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w };
+      const float ls[8] = { l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w };
+      float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b)), d = mx - mn, h = 0.0;
+      if (d >= 1e-5) {
+        h = mx == c.r ? (c.g - c.b) / d : (mx == c.g ? (c.b - c.r) / d + 2.0 : (c.r - c.g) / d + 4.0);
+        h = h < 0.0 ? h * 60.0 + 360.0 : h * 60.0;
       }
-      c = c * (1.0 - p2.x * 0.42) + p2.x * 0.3;
-      return float4(clamp(c, 0.0, 1.0) * s.a, s.a);
+      int i = 0;
+      while (i < 7 && h >= at[i + 1]) i++;
+      int j = (i + 1) % 8;
+      float t = smoothstep(at[i], at[i + 1], h);
+      float turned = mix(hs[i], hs[j], t), sat = mix(ss[i], ss[j], t), light = mix(ls[i], ls[j], t);
+      float l = luma(c), vivid = mx > 0.0 ? d / mx : 0.0;
+      if (turned != 0.0) { c = turn(c, turned * 30.0 * 0.01745329252); c += l - luma(c); }
+      c = l + (c - l) * (1.0 + sat * (sat > 0.0 ? 1.2 : 1.0));
+      c *= 1.0 + light * (light > 0.0 ? 0.8 : 0.7) * smoothstep(0.04, 0.3, vivid);
+      // あふれた色は、明るさを保ったまま彩度を下げて収める
+      float m = clamp(luma(c), 0.0, 1.0), hi = max(c.r, max(c.g, c.b)), lo = min(c.r, min(c.g, c.b));
+      if (hi > 1.0) c = m + (c - m) * ((1.0 - m) / max(1e-5, hi - m));
+      if (lo < 0.0) c = m + (c - m) * (m / max(1e-5, m - lo));
+      return float4(clamp(ending(c, hue, fade), 0.0, 1.0) * s.a, s.a);
     }
     [[stitchable]] float4 finish(coreimage::sample_t s, float vignette, float grain, float time, float2 size, coreimage::destination d) {
       float2 uv = d.coord() / size;

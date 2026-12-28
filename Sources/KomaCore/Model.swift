@@ -339,6 +339,8 @@ public struct ColorAdjust: Codable, Equatable, Hashable, Sendable {
     public var liftR = 0.0, liftG = 0.0, liftB = 0.0
     public var gammaR = 0.0, gammaG = 0.0, gammaB = 0.0
     public var gainR = 0.0, gainG = 0.0, gainB = 0.0
+    public var curves = ToneCurves()
+    public var bands = ColorBands()
 
     public init() {}
     public static let identity = ColorAdjust()
@@ -354,7 +356,7 @@ public struct ColorAdjust: Codable, Equatable, Hashable, Sendable {
         \.gainR, \.gainG, \.gainB,
     ]
 
-    /// 2つの補正を足し合わせる（フィルターの強さと手動補正の合成に使う）
+    /// 2つの補正を足し合わせる（フィルターの強さと手動補正の合成に使う）。カーブと色ごとの調整は自分のものを残す。
     public func adding(_ other: ColorAdjust, amount: Double) -> ColorAdjust {
         var out = self
         for f in Self.fields { out[keyPath: f] += other[keyPath: f] * amount }
@@ -455,6 +457,8 @@ public struct Clip: Identifiable, Codable, Equatable, Sendable {
 
     // 見た目
     public var color = ColorAdjust()
+    /// 自動の色合わせ。color とは別に足し合わせる。
+    public var colorMatch: ColorMatch?
     public var filterID: String?
     public var filterAmount = 1.0
     public var lutPath: String?

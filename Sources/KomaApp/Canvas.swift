@@ -11,10 +11,11 @@ struct CanvasRep: NSViewRepresentable {
     let frame: Int
     let isPlaying: Bool
     let guides: Bool
+    let isPicking: Bool
     func makeNSView(context: Context) -> CanvasNSView { CanvasNSView(editor: editor) }
     func updateNSView(_ v: CanvasNSView, context: Context) {
         v.aspect = editor.project.settings.aspect
-        v.overlay.isBusy = isPlaying; v.overlay.guides = guides
+        v.overlay.isBusy = isPlaying; v.overlay.guides = guides; v.overlay.isPicking = isPicking
         v.needsLayout = true; v.overlay.needsDisplay = true
     }
 }
@@ -50,6 +51,9 @@ final class CanvasOverlay: NSView {
     var stage = CGRect.zero
     var isBusy = false
     var guides = false
+    /// 画面から色を選んでいるところか
+    var isPicking = false { didSet { if isPicking != oldValue { window?.invalidateCursorRects(for: self) } } }
+    override func resetCursorRects() { if isPicking { addCursorRect(stage, cursor: .crosshair) } }
     private var lines: [(CGPoint, CGPoint)] = []
 
     init(editor: Editor) { self.editor = editor; super.init(frame: .zero); wantsLayer = true; clipsToBounds = true; registerForDraggedTypes([.string, .fileURL]) }
@@ -84,7 +88,7 @@ final class CanvasOverlay: NSView {
             p.stroke()
             let safe = NSBezierPath(rect: stage.insetBy(dx: stage.width * 0.05, dy: stage.height * 0.05)); safe.setLineDash([4, 4], count: 2, phase: 0); safe.lineWidth = 0.75; safe.stroke()
         }
-        guard !isBusy, let c = clip, let b = box(c) else { return }
+        guard !isBusy, !isPicking, let c = clip, let b = box(c) else { return }
         let mark = NSColor(hex: 0xFFB224), k = corners(b)
         let p = NSBezierPath(); p.move(to: k[0]); k.dropFirst().forEach { p.line(to: $0) }; p.close(); p.lineWidth = 1.5
         mark.setStroke(); p.stroke()
@@ -101,6 +105,7 @@ final class CanvasOverlay: NSView {
     override func mouseDown(with e: NSEvent) {
         window?.makeFirstResponder(self)
         let p = convert(e.locationInWindow, from: nil)
+        if editor.isPickingColor { editor.pickBand(at: unit(p)); return }
         if let c = clip, let b = box(c) {
             let o = at(b.center), l = Double(local(c))
             if hypot(p.x - knob(b).x, p.y - knob(b).y) < 11 { drag = .rotate(atan2(p.y - o.y, p.x - o.x), c.value(.rotation, atLocal: l)); return }
@@ -117,7 +122,7 @@ final class CanvasOverlay: NSView {
         let hit = clip.flatMap { c in box(c)?.contains(u, canvas: stage.size) == true && (c.isTitle || found?.isTitle != true) ? c : nil } ?? found
         guard let c = hit else { editor.selection = []; return }
         if editor.selection != [c.id] { editor.selection = [c.id] }
-        if e.clickCount == 2, c.isTitle { editor.focusText += 1; return }
+        if e.clickCount == 2, c.isTitle { editor.editText(); return }
         let l = Double(local(c)); drag = .move(p, c.value(.x, atLocal: l), c.value(.y, atLocal: l))
     }
 

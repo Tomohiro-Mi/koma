@@ -475,6 +475,7 @@ public extension Project {
         update(clipID) { c in
             c.content = .media(item.id)
             c.name = item.name
+            c.colorMatch = nil // 前の絵から求めたものなので引き継がない
             c.sourceStart = 0
             c.isReversed = false
             if item.kind == .video {

@@ -53,7 +53,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case 126: editor.jumpCut(-1)                                            // ↑
         case 115: play.seek(0)                                                  // Home
         case 119: play.seek(max(0, editor.project.duration - 1))                // End
-        case 53: editor.selection = []; editor.pickedTransition = nil           // Esc
+        case 53: // Esc
+            if editor.isPickingColor { editor.isPickingColor = false } else { editor.selection = []; editor.pickedTransition = nil }
         default:
             switch e.charactersIgnoringModifiers?.lowercased() {
             case "b": editor.split(all: shift)

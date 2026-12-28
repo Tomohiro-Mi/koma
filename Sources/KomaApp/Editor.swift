@@ -11,15 +11,20 @@ import SwiftUI
     private(set) var revision = 0
     private(set) var url: URL?
     var isOpen = false
-    var selection: Set<UUID> = [] { didSet { if !selection.isEmpty { pickedTransition = nil } } }
+    var selection: Set<UUID> = [] { didSet { if !selection.isEmpty { pickedTransition = nil }; if isPickingColor, selection != oldValue { isPickingColor = false } } }
     /// 選んでいる切り替え（後ろ側のクリップの id）
     var pickedTransition: UUID?
     var isSnapping = true
     /// 増えるたびに、右側の文字欄へ入力を移す
     var focusText = 0
+    /// 右側に出している、クリップの設定の種類
+    var panel = ClipPanel.place
     var tab: LibraryTab = .media
     var sheet: Sheet?
     var toast: String?
+    /// 「特定の色だけ」で選んでいる色と、画面から選んでいる最中か
+    var band = ColorBand.red
+    var isPickingColor = false
     /// 時間のかかる処理の名前と進み具合
     var busy: (text: String, progress: Double?)?
     let playback = Playback()
@@ -93,7 +98,7 @@ import SwiftUI
         do { open(try ProjectFile.load(file), url: file) } catch { toast = "「\(file.lastPathComponent)」を開けませんでした。\(error.localizedDescription)"; refreshRecents() }
     }
 
-    func closeProject() { saveNow(); playback.close(); isOpen = false; selection = []; refreshRecents() }
+    func closeProject() { saveNow(); playback.close(); isOpen = false; selection = []; isPickingColor = false; refreshRecents() }
 
     /// 同じ名前のファイルがあれば番号を付ける（既存のものは上書きしない）
     static func free(_ name: String) -> URL {
@@ -256,6 +261,8 @@ import SwiftUI
         var c = c; if let start { c.start = start }
         edit(name) { $0.place(c, onTrack: track) }
         selection = [c.id]
+        // 調整レイヤーは色をかけるために置くので、色の欄から見せる
+        if case .adjustment = c.content { panel = .color } else { panel = .place }
     }
     private var selectedSpan: Range<Int>? {
         let c = selectedClips.filter { !$0.isTitle }
@@ -273,13 +280,13 @@ import SwiftUI
     func applyFilter(_ id: String?, to ids: Set<UUID>) {
         guard !ids.isEmpty else { toast = "フィルターをかけるクリップを選んでください"; return }
         edit("フィルター") { $0.update(ids) { $0.filterID = id; if $0.filterAmount == 0 { $0.filterAmount = 1 } } }
-        selection = ids
+        selection = ids; panel = .color
     }
     func applyEffect(_ id: String, to ids: Set<UUID>) {
         guard !ids.isEmpty else { toast = "エフェクトをかけるクリップを選んでください"; return }
         let v = Catalog.effect(id)?.value ?? 0.5
         edit("エフェクト") { $0.update(ids) { c in if !c.effects.contains(where: { $0.type == id }) { c.effects.append(EffectInstance(type: id, amount: v)) } } }
-        selection = ids
+        selection = ids; panel = .effect
     }
     /// 選んだクリップの頭、なければ再生位置にいちばん近い切れ目に入れる
     func applyTransition(_ id: String, near frame: Int? = nil, track: Int? = nil) {
@@ -332,6 +339,14 @@ import SwiftUI
     private struct Chosen { let revision: Int; let selection: Set<UUID>; let clips: [Clip]; let isAudio: Bool }
     @ObservationIgnored private var chosenCache: Chosen?
     var single: Clip? { selection.count == 1 ? selectedClips.first : nil }
+
+    /// 右側の文字欄で題字を直し始める
+    func editText() {
+        let isHidden = panel != .place
+        panel = .place
+        // 欄が出てから入力を移す
+        if isHidden { Task { try? await Task.sleep(for: .milliseconds(60)); focusText += 1 } } else { focusText += 1 }
+    }
 
     /// 選択中のクリップすべてに同じ変更をかける
     func change(_ name: String, merging: Bool = true, _ body: (inout Clip) -> Void) { let ids = selection; edit(name, merging: merging) { $0.update(ids, body) } }
@@ -443,6 +458,47 @@ import SwiftUI
         var made: Set<UUID> = []
         edit("音の切り離し") { p in for i in ids { if let a = p.detachAudio(i) { made.insert(a) } } }
         if made.isEmpty { toast = "切り離せる音がありません。音のある動画を選び、消音になっていないか確かめてください" } else { selection = made }
+    }
+
+    /// 色をそろえる。基準を渡せばその見た目に、渡さなければ全体のまんなかに寄せる。ids が空ならメイン全体。
+    func matchColors(_ ids: Set<UUID> = [], to reference: UUID? = nil) {
+        guard busy == nil else { return }
+        let ids = reference.map { ids.subtracting([$0]) } ?? ids
+        busy = ("色を調べています", 0)
+        Task {
+            let found = await ColorSampler.match(project, ids: ids, reference: reference) { p in Task { @MainActor in if self.busy != nil { self.busy?.progress = p } } }
+            busy = nil
+            guard !found.isEmpty else { toast = reference == nil ? "色をそろえるには、写真か動画が2つ以上いります" : "色を合わせられる写真や動画がありません"; return }
+            let real = found.filter { !$0.value.isNegligible }
+            edit("色合わせ") { p in for (id, _) in found { p.update(id) { $0.colorMatch = real[id] } } }
+            toast = real.isEmpty ? "もう色がそろっているので、変えていません" : "\(real.count) 個のクリップの色をそろえました。強さは右側の「色合わせ」で変えられます"
+        }
+    }
+    private func matched(_ ids: Set<UUID>) -> [UUID] { (ids.isEmpty ? project.mainTrack?.clips ?? [] : project.tracks.flatMap(\.clips).filter { ids.contains($0.id) }).filter { $0.colorMatch != nil }.map(\.id) }
+    func hasMatch(_ ids: Set<UUID>) -> Bool { ids.isEmpty ? project.mainTrack?.clips.contains { $0.colorMatch != nil } ?? false : selectedClips.contains { $0.colorMatch != nil } }
+    func removeMatch(_ ids: Set<UUID>) { let list = matched(ids); edit("色合わせを外す") { $0.update(Set(list)) { $0.colorMatch = nil } } }
+
+    /// 画面から色を選び始める
+    func startPicking() {
+        guard let c = selectedClips.first else { return }
+        playback.pause()
+        if !(c.start..<c.end).contains(playhead) { playback.seek(c.start + c.duration / 2) }
+        isPickingColor = true
+        toast = "変えたい色を、画面の上でクリックしてください"
+    }
+    /// 画面の1点（左上が 0,0、右下が 1,1）の色から、調整する色の範囲を選ぶ
+    func pickBand(at u: CGPoint) {
+        isPickingColor = false
+        guard (0...1).contains(u.x), (0...1).contains(u.y), let c = selectedClips.first, let l = project.locate(c.id) else { return }
+        // 上に載っている題字や飾りを除き、色ごとの調整をかける前の色を見る
+        var p = project
+        for i in p.tracks.indices where i > l.track { p.tracks[i].isHidden = true }
+        p.update(selection) { $0.color.bands = ColorBands(); $0.color.hue = 0; $0.color.fade = 0 }
+        let s = p.settings.size, k = 480 / max(s.width, s.height), frame = playhead
+        Task {
+            guard let image = try? await Exporter.still(p, frame: frame, size: CGSize(width: (s.width * k / 2).rounded() * 2, height: (s.height * k / 2).rounded() * 2)), let color = ColorSampler.color(in: image, at: u) else { return }
+            if let b = ColorBand.nearest(color) { band = b; toast = "「\(b.label)」を選びました" } else { toast = "色味がほとんどない所です。色のはっきりした所を選んでください" }
+        }
     }
 
     /// 話し声を字幕にする
@@ -568,4 +624,11 @@ enum LibraryTab: String, CaseIterable, Identifiable {
         case .audio: "music.note"
         }
     }
+}
+
+/// 右側の、クリップの設定の分け方
+enum ClipPanel: String, CaseIterable, Identifiable {
+    case place, color, effect, sound
+    var id: String { rawValue }
+    var label: String { switch self { case .place: "配置"; case .color: "色"; case .effect: "効果"; case .sound: "音" } }
 }

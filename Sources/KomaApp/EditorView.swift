@@ -19,7 +19,7 @@ struct EditorView: View {
                     LibraryView().frame(width: min(libraryWidth, g.size.width * 0.4))
                     Divide(vertical: true) { libraryWidth = min(max(libraryWidth + $0, 280), 620) }
                     VStack(spacing: 0) {
-                        CanvasRep(editor: editor, revision: editor.revision, selection: editor.selection, frame: editor.playback.frame, isPlaying: editor.playback.isPlaying, guides: guides)
+                        CanvasRep(editor: editor, revision: editor.revision, selection: editor.selection, frame: editor.playback.frame, isPlaying: editor.playback.isPlaying, guides: guides, isPicking: editor.isPickingColor)
                             .overlay(alignment: .top) { if let n = editor.playback.note { HStack(spacing: 6) { ProgressView().controlSize(.small); Text(n).font(.system(size: 12)) }.padding(.horizontal, 12).padding(.vertical, 7).background(Ink.raised, in: Capsule()).padding(.top, 14) } }
                             .overlay(alignment: .bottom) { if let t = editor.toast { ToastView(text: t).padding(.horizontal, 20).padding(.bottom, 24) } }
                         Transport(guides: $guides)
@@ -136,6 +136,7 @@ struct TimelineBar: View {
                     Button("写真に寄り引きをつける") { editor.edit("動きをまとめて") { $0.applyMotion(ids: ids) } }
                     Button("おまかせで切り替えを入れる") { editor.edit("切り替えをまとめて") { $0.applyTransitions(["dissolve", "pushLeft", "zoomIn", "wipeDiagonal", "circleOpen", "whipLeft"], ids: ids) } }
                     Button("切り替えを全部消す") { editor.edit("切り替えの削除") { $0.removeTransitions(ids: ids) } }
+                    Button("色のばらつきをそろえる") { editor.matchColors(ids) }
                     Button("撮影日を入れる") { editor.edit("撮影日") { $0.addDateCaptions(preset: "dateMinimal", ids: ids) } }
                 }
                 Button("撮影日順に並べる") { editor.edit("日付順") { $0.sortMainByDate() } }

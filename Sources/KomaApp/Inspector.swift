@@ -75,6 +75,10 @@ struct QuickTools: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(ids.isEmpty ? "メイントラック全体にかけます。" : "選んだ \(ids.count) 個のクリップにかけます。").font(.system(size: 11)).foregroundStyle(Ink.dim)
             row("切れ目を拍に合わせる", "metronome") { snap(ids) }
+            HStack(spacing: 6) {
+                row("色のばらつきをそろえる", "circle.lefthalf.filled") { editor.matchColors(ids) }
+                if editor.hasMatch(ids) { Button("外す") { editor.removeMatch(ids) }.buttonStyle(QuietButton()) }
+            }
             row("写真に寄り引きをつける", "arrow.up.left.and.arrow.down.right") { editor.edit("動きをまとめて") { $0.applyMotion(ids: ids) } }
             HStack(spacing: 6) {
                 Picker("", selection: $transition) { ForEach(Catalog.transitions) { Text($0.label).tag($0.id) } }.labelsHidden().controlSize(.small)
@@ -136,24 +140,40 @@ struct ClipInspector: View {
             let item = editor.project.mediaItem(for: c)
             let isAudio = editor.isAudioSelected
             let many = clips.count > 1
+            let hasPicture = clips.contains { $0.mediaID != nil || $0.isPlaceholder }
+            let panels = isAudio ? [] : ClipPanel.allCases.filter { p in switch p { case .place: true; case .color: !c.isTitle; case .effect: true; case .sound: clips.contains { editor.project.mediaItem(for: $0)?.hasAudio ?? false } } }
+            let panel = panels.contains(editor.panel) ? editor.panel : .place
             PanelHead(title: many ? "\(clips.count) 個のクリップ" : (c.name.isEmpty ? "クリップ" : c.name), note: many ? "変更は全部にかかります" : "\(String(format: "%.2f", editor.project.seconds(c.duration))) 秒")
             if !many, let m = item, m.isMissing { MissingNote(item: m) }
             if isAudio {
                 AudioSection(c: c)
                 TimeSection(c: c)
             } else {
-                if !many, c.isTitle { TitleSection(clip: c) }
-                if !many, case .overlay(let o) = c.content { OverlaySection(spec: o) }
-                if !many, case .background(let b) = c.content { Group2("背景") { BackgroundEditor(spec: Binding(get: { b }, set: { v in editor.change("背景") { $0.content = .background(v) } })) } }
-                if case .adjustment = c.content {} else { PlaceSection(c: c) }
-                if clips.contains(where: { $0.mediaID != nil || $0.isPlaceholder }) { FrameSection(c: c); MotionSection(c: c) }
-                AnimationSection(isTitle: c.isTitle)
-                if clips.contains(where: { $0.mediaID != nil }) { TimeSection(c: c) } else if !many { LengthSection() }
-                if !c.isTitle { ColorSection(c: c) }
-                EffectSection()
-                if clips.contains(where: { $0.mediaID != nil || $0.isPlaceholder }) { CutoutSection(c: c) }
-                if clips.contains(where: { editor.project.mediaItem(for: $0)?.hasAudio ?? false }) { AudioSection(c: c) }
-                if many { Group2("まとめて整える") { QuickTools() } }
+                HStack(spacing: 2) {
+                    ForEach(panels) { p in
+                        Button { editor.panel = p } label: {
+                            Text(p.label).font(.system(size: 12, weight: p == panel ? .semibold : .regular)).foregroundStyle(p == panel ? Ink.text : Ink.dim).frame(maxWidth: .infinity).frame(height: 24)
+                                .background(p == panel ? Ink.line : .clear, in: RoundedRectangle(cornerRadius: 5)).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityAddTraits(p == panel ? .isSelected : [])
+                    }
+                }.padding(2).background(Ink.canvas.opacity(0.7), in: RoundedRectangle(cornerRadius: 7)).padding(.horizontal, 12).padding(.vertical, 8)
+                    .overlay(alignment: .bottom) { Rectangle().fill(Ink.canvas).frame(height: 1) }
+                switch panel {
+                case .place:
+                    if !many, c.isTitle { TitleSection(clip: c) }
+                    if !many, case .overlay(let o) = c.content { OverlaySection(spec: o) }
+                    if !many, case .background(let b) = c.content { Group2("背景") { BackgroundEditor(spec: Binding(get: { b }, set: { v in editor.change("背景") { $0.content = .background(v) } })) } }
+                    if case .adjustment = c.content {} else { PlaceSection(c: c) }
+                    if hasPicture { FrameSection(c: c); MotionSection(c: c) }
+                    AnimationSection(isTitle: c.isTitle)
+                    if clips.contains(where: { $0.mediaID != nil }) { TimeSection(c: c) } else if !many { LengthSection() }
+                    if many { Group2("まとめて整える") { QuickTools() } }
+                case .color: ColorSection(c: c)
+                case .effect:
+                    EffectSection()
+                    if hasPicture { CutoutSection(c: c) }
+                case .sound: AudioSection(c: c)
+                }
             }
         }
     }
@@ -476,7 +496,15 @@ struct TimeSection: View {
 struct ColorSection: View {
     let c: Clip
     @Environment(Editor.self) private var editor
-    private func row(_ label: String, _ p: WritableKeyPath<ColorAdjust, Double>, _ range: ClosedRange<Double> = -1...1) -> some View { ValueRow(label: label, value: editor.bind("色の調整", (\Clip.color).appending(path: p), 0), range: range, style: .signed) }
+    private typealias Item = (label: String, path: WritableKeyPath<ColorAdjust, Double>, low: Double)
+    private static let basic: [Item] = [("明るさ", \.exposure, -1), ("コントラスト", \.contrast, -1), ("明るい所", \.highlights, -1), ("暗い所", \.shadows, -1), ("鮮やかさ", \.saturation, -1), ("自然な彩度", \.vibrance, -1), ("あたたかさ", \.temperature, -1), ("緑〜桃", \.tint, -1), ("色相", \.hue, -1)]
+    private static let texture: [Item] = [("くっきり", \.sharpen, 0), ("光のにじみ", \.bloom, 0), ("色あせ", \.fade, 0), ("周辺減光", \.vignette, -1), ("粒子", \.grain, 0)]
+    private static let wheels: [WritableKeyPath<ColorAdjust, Double>] = [\.liftR, \.liftG, \.liftB, \.gammaR, \.gammaG, \.gammaB, \.gainR, \.gainG, \.gainB]
+    private func rows(_ list: [Item]) -> some View {
+        VStack(spacing: 3) { ForEach(list, id: \.label) { i in ValueRow(label: i.label, value: editor.bind("色の調整", (\Clip.color).appending(path: i.path), 0), range: i.low...1, style: .signed) } }
+    }
+    private func isChanged(_ list: [WritableKeyPath<ColorAdjust, Double>]) -> Bool { list.contains { c.color[keyPath: $0] != 0 } }
+    private func reset(_ list: [WritableKeyPath<ColorAdjust, Double>]) { editor.change("色を戻す", merging: false) { c in for p in list { c.color[keyPath: p] = 0 } } }
     var body: some View {
         Group2("フィルター") {
             VStack(alignment: .leading, spacing: 6) {
@@ -494,16 +522,12 @@ struct ColorSection: View {
                 }
             }
         }
-        Group2("色の調整", isChanged: !c.color.isIdentity, reset: { editor.change("色を戻す", merging: false) { $0.color = ColorAdjust() } }) {
-            VStack(spacing: 3) {
-                row("明るさ", \.exposure); row("コントラスト", \.contrast); row("明るい所", \.highlights); row("暗い所", \.shadows)
-                row("鮮やかさ", \.saturation); row("自然な彩度", \.vibrance); row("あたたかさ", \.temperature); row("緑〜桃", \.tint); row("色相", \.hue)
-            }
-        }
-        Group2("質感", open: false) {
-            VStack(spacing: 3) { row("くっきり", \.sharpen, 0...1); row("光のにじみ", \.bloom, 0...1); row("色あせ", \.fade, 0...1); row("周辺減光", \.vignette); row("粒子", \.grain, 0...1) }
-        }
-        Group2("影・中間・光の色", open: false) {
+        if editor.selectedClips.contains(where: { editor.project.mediaItem(for: $0) != nil }) { MatchSection(c: c) }
+        Group2("色の調整", isChanged: isChanged(Self.basic.map(\.path)), reset: { reset(Self.basic.map(\.path)) }) { rows(Self.basic) }
+        CurveSection(c: c)
+        BandSection(c: c)
+        Group2("質感", open: false, isChanged: isChanged(Self.texture.map(\.path)), reset: { reset(Self.texture.map(\.path)) }) { rows(Self.texture) }
+        Group2("影・中間・光の色", open: false, isChanged: isChanged(Self.wheels), reset: { reset(Self.wheels) }) {
             HStack(alignment: .top, spacing: 8) {
                 Wheel(label: "影", r: editor.bind("影の色", \.color.liftR, 0), g: editor.bind("影の色", \.color.liftG, 0), b: editor.bind("影の色", \.color.liftB, 0), reach: 0.25)
                 Wheel(label: "中間", r: editor.bind("中間の色", \.color.gammaR, 0), g: editor.bind("中間の色", \.color.gammaG, 0), b: editor.bind("中間の色", \.color.gammaB, 0), reach: 0.4)
@@ -521,12 +545,14 @@ struct Wheel: View {
     @Binding var b: Double
     let reach: Double
     private static let axes: [Double] = [90, 210, 330].map { $0 * .pi / 180 }
+    /// 真上が赤で、時計回りに青、緑（axes と同じ並び）
+    private static let ring: [Color] = [0, 300, 240, 180, 120, 60, 0].map { Color(hue: $0 / 360, saturation: 0.85, brightness: 0.95) }
     private var point: CGPoint { let v = [r, g, b]; return CGPoint(x: zip(v, Self.axes).reduce(0) { $0 + $1.0 * cos($1.1) } / reach * 2 / 3, y: -zip(v, Self.axes).reduce(0) { $0 + $1.0 * sin($1.1) } / reach * 2 / 3) }
     var body: some View {
         VStack(spacing: 5) {
             GeometryReader { q in
                 let d = q.size.width, p = point
-                Circle().fill(AngularGradient(colors: [90, 210, 330, 450].indices.map { [Color.red, .green, .blue, .red][$0] }, center: .center, startAngle: .degrees(-90), endAngle: .degrees(-450))).opacity(0.5)
+                Circle().fill(AngularGradient(colors: Self.ring, center: .center, startAngle: .degrees(-90), endAngle: .degrees(270))).opacity(0.5)
                     .overlay(Circle().fill(RadialGradient(colors: [Ink.panel, Ink.panel.opacity(0)], center: .center, startRadius: 0, endRadius: d * 0.5)))
                 Circle().fill(.white).frame(width: 9, height: 9).position(x: d / 2 + p.x * d / 2, y: d / 2 + p.y * d / 2)
                 Circle().fill(.clear).contentShape(Circle()).gesture(DragGesture(minimumDistance: 0).onChanged { v in

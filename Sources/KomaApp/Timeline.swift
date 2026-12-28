@@ -631,6 +631,10 @@ final class TimelineNSView: NSView {
             add("見た目を貼り付け", enabled: editor.canPasteStyle) { [editor] in editor.pasteStyle() }
             menu.addItem(.separator())
             if c?.mediaID != nil || c?.isPlaceholder == true { add("素材を差し替える…") { [editor] in editor.pickFiles { urls in editor.importMedia(urls) { editor.fill(from: id, with: $0) } } } }
+            if m != nil, m?.kind != .audio {
+                let others = selection.subtracting([id])
+                add(others.isEmpty ? "メイン全体をこの色に寄せる" : "選んだほかのクリップをこの色に合わせる") { [editor] in editor.matchColors(others, to: id) }
+            }
             if m?.kind == .video, m?.hasAudio == true {
                 add("音を切り離す") { [editor] in editor.detachAudio() }
             }

@@ -27,7 +27,10 @@ import ObjectiveC
         lines = s.split(separator: "\n").map(String.init); out = []; running = true
         Task { for l in lines { await run(l) }; try? out.joined(separator: "\n").write(to: folder.appendingPathComponent("done"), atomically: true, encoding: .utf8); running = false }
     }
+    /// 次の操作を、開いている小窓（ポップオーバー）に送るか
+    private var aimsPopover = false
     private var window: NSWindow? {
+        if aimsPopover, let p = NSApp.windows.first(where: { $0.isVisible && String(describing: type(of: $0)).contains("Popover") }) { return p }
         let w = NSApp.windows.filter { $0.isVisible && $0.frame.width > 500 }.max { $0.frame.width < $1.frame.width }
         return w?.attachedSheet ?? w
     }
@@ -83,6 +86,7 @@ import ObjectiveC
             _ = v.draggingEntered(d); if v is TimelineNSView { _ = v.draggingUpdated(d) }; await rest(150)
             if a.contains("hold") { return }
             out.append("受け取り \(v.performDragOperation(d))")
+        case "pop": aimsPopover = a.contains("on")
         case "wait": await rest(Int(n[0]))
         case "open": editor.open(file: URL(fileURLWithPath: String(line.dropFirst(5))))
         case "import": editor.importMedia([URL(fileURLWithPath: String(line.dropFirst(7)))])
