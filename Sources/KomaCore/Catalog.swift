@@ -208,18 +208,18 @@ public enum Filters {
         f("silver", "銀残し", "シネマ") { $0.saturation = -0.55; $0.contrast = 0.35; $0.sharpen = 0.25; $0.grain = 0.18 },
         f("gold", "黄金の時間", "シネマ") { $0.temperature = 0.32; $0.gainR = 0.08; $0.gainB = -0.1; $0.bloom = 0.25; $0.contrast = 0.06; $0.shadows = 0.1 },
 
-        f("portra", "ポートラ風", "フィルム") {
+        f("portra", "ポートラ風", "フィルム調") {
             $0.fade = 0.12; $0.temperature = 0.1; $0.saturation = -0.06; $0.contrast = 0.02; $0.gainR = 0.03; $0.liftG = 0.015; $0.grain = 0.16; $0.highlights = -0.12
         },
-        f("superia", "スーペリア風", "フィルム") {
+        f("superia", "スーペリア風", "フィルム調") {
             $0.fade = 0.1; $0.liftG = 0.035; $0.gainR = 0.02; $0.gainB = 0.02; $0.contrast = 0.12; $0.saturation = 0.08; $0.grain = 0.22
         },
-        f("utsurun", "使い捨てカメラ", "フィルム") {
+        f("utsurun", "使い捨てカメラ", "フィルム調") {
             $0.exposure = 0.08; $0.contrast = 0.24; $0.fade = 0.1; $0.temperature = 0.08; $0.liftG = 0.03; $0.vignette = 0.45; $0.grain = 0.35; $0.saturation = 0.1
         },
-        f("chrome", "クラシッククローム", "フィルム") { $0.saturation = -0.24; $0.contrast = 0.16; $0.liftB = 0.02; $0.gainG = -0.01; $0.shadows = -0.08; $0.grain = 0.12 },
-        f("matte", "マット", "フィルム") { $0.fade = 0.26; $0.contrast = -0.05; $0.saturation = -0.12; $0.grain = 0.1 },
-        f("cine800", "タングステン 800", "フィルム") { $0.temperature = -0.16; $0.bloom = 0.38; $0.gainR = 0.07; $0.fade = 0.08; $0.grain = 0.24; $0.contrast = 0.1 },
+        f("chrome", "クラシッククローム", "フィルム調") { $0.saturation = -0.24; $0.contrast = 0.16; $0.liftB = 0.02; $0.gainG = -0.01; $0.shadows = -0.08; $0.grain = 0.12 },
+        f("matte", "マット", "フィルム調") { $0.fade = 0.26; $0.contrast = -0.05; $0.saturation = -0.12; $0.grain = 0.1 },
+        f("cine800", "タングステン 800", "フィルム調") { $0.temperature = -0.16; $0.bloom = 0.38; $0.gainR = 0.07; $0.fade = 0.08; $0.grain = 0.24; $0.contrast = 0.1 },
 
         f("spring", "春 さくら", "季節") { $0.exposure = 0.12; $0.tint = 0.12; $0.fade = 0.08; $0.contrast = -0.08; $0.bloom = 0.18; $0.vibrance = 0.12 },
         f("summer", "夏 ソーダ", "季節") { $0.exposure = 0.08; $0.temperature = -0.08; $0.vibrance = 0.42; $0.contrast = 0.14; $0.gainB = 0.04; $0.liftG = 0.01 },

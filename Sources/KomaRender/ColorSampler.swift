@@ -94,11 +94,13 @@ public enum ColorSampler {
         return ColorStats(last.map { out.map($0) } ?? out)
     }
 
-    /// 補正のあとにかかる LUT
+    /// 補正のあとにかかる LUT とフィルムの色
     private static func finish(_ c: Clip) -> (@Sendable (ColorMath.RGB) -> ColorMath.RGB)? {
-        guard let path = c.lutPath, c.lutAmount > 0, let t = LUTStore.shared.table(path) else { return nil }
-        let k = Float(min(1, c.lutAmount))
-        return { $0 * (1 - k) + t.color(at: $0) * k }
+        let film = c.film
+        let list: [(LUTStore.Table, Float)] = [(c.lutPath.flatMap { LUTStore.shared.table($0) }, c.lutAmount), (film.flatMap { LUTStore.shared.film($0) }, film?.amount ?? 0)]
+            .compactMap { t, k in t.flatMap { k > 0 ? ($0, Float(min(1, k))) : nil } }
+        guard !list.isEmpty else { return nil }
+        return { list.reduce($0) { v, x in v * (1 - x.1) + x.0.color(at: v) * x.1 } }
     }
 
     private static func gather(_ list: [(Clip, MediaItem?)], fps: Int, progress: @escaping @Sendable (Double) -> Void) async -> [UUID: [ColorMath.RGB]] {

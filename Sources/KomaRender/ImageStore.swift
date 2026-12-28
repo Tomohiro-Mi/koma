@@ -1,6 +1,7 @@
 import CoreImage
 import CoreVideo
 import Foundation
+import KomaCore
 import ImageIO
 
 enum ColorSpaces {
@@ -108,6 +109,18 @@ public final class LUTStore: @unchecked Sendable {
         if let t = tables[path] { return t }
         let t = (try? String(contentsOfFile: path, encoding: .utf8)).flatMap(Self.parse)
         tables[path] = t
+        return t
+    }
+
+    /// フィルムの色の変換表。組み合わせごとに一度だけ計算する。
+    func film(_ f: FilmLook) -> Table? {
+        guard let s = Films.stock(f.stock) else { return nil }
+        let p = Films.print(f.print), key = "film:\(s.id)/\(p.id)"
+        lock.lock(); defer { lock.unlock() }
+        if let t = tables[key] { return t }
+        let v = FilmMath(s, print: p).table(33).flatMap { c -> [Float] in [c.x, c.y, c.z, 1] }
+        let t = Table(size: 33, data: v.withUnsafeBufferPointer { Data(buffer: $0) }, title: s.label)
+        tables[key] = t
         return t
     }
 

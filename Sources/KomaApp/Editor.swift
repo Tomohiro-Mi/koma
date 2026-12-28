@@ -25,6 +25,8 @@ import SwiftUI
     /// 「特定の色だけ」で選んでいる色と、画面から選んでいる最中か
     var band = ColorBand.red
     var isPickingColor = false
+    /// フィルターの棚で、フィルムのほうを見せるか
+    var showsFilms = false
     /// 時間のかかる処理の名前と進み具合
     var busy: (text: String, progress: Double?)?
     let playback = Playback()
@@ -247,6 +249,7 @@ import SwiftUI
         case .background(let b): put(Clip(content: .background(b), start: at, duration: frames(3), name: b.style.label), "背景の追加", track ?? project.mainIndex)
         case .adjustment: put(Clip(content: .adjustment, start: at, duration: selectedSpan?.count ?? frames(5), name: "調整レイヤー"), "調整レイヤーの追加", track, start: frame == nil ? selectedSpan?.lowerBound : nil)
         case .filter(let id): applyFilter(id, to: target(frame, track))
+        case .film(let id): applyFilm(id, to: target(frame, track))
         case .effect(let id): applyEffect(id, to: target(frame, track))
         case .transition(let id): applyTransition(id, near: frame, track: track)
         case .sound(let id):
@@ -280,6 +283,12 @@ import SwiftUI
     func applyFilter(_ id: String?, to ids: Set<UUID>) {
         guard !ids.isEmpty else { toast = "フィルターをかけるクリップを選んでください"; return }
         edit("フィルター") { $0.update(ids) { $0.filterID = id; if $0.filterAmount == 0 { $0.filterAmount = 1 } } }
+        selection = ids; panel = .color
+    }
+    func applyFilm(_ id: String?, to ids: Set<UUID>) {
+        guard !ids.isEmpty else { toast = "フィルムをかけるクリップを選んでください"; return }
+        let look = Films.stock(id).map(FilmLook.init)
+        edit(look == nil ? "フィルムを外す" : "フィルム") { $0.update(ids) { $0.film = look } }
         selection = ids; panel = .color
     }
     func applyEffect(_ id: String, to ids: Set<UUID>) {
@@ -413,7 +422,7 @@ import SwiftUI
     func pasteStyle() {
         guard let s = styleBoard else { return }
         change("見た目の貼り付け", merging: false) { c in
-            c.color = s.color; c.filterID = s.filterID; c.filterAmount = s.filterAmount; c.lutPath = s.lutPath; c.lutAmount = s.lutAmount
+            c.color = s.color; c.filterID = s.filterID; c.filterAmount = s.filterAmount; c.lutPath = s.lutPath; c.lutAmount = s.lutAmount; c.film = s.film
             c.effects = s.effects.map { var e = $0; e.id = UUID(); return e }
             c.opacity = s.opacity; c.blend = s.blend; c.cornerRadius = s.cornerRadius; c.borderWidth = s.borderWidth; c.borderColor = s.borderColor; c.shadow = s.shadow
             c.animIn = s.animIn; c.animOut = s.animOut; c.animLoop = s.animLoop
@@ -493,7 +502,7 @@ import SwiftUI
         // 上に載っている題字や飾りを除き、色ごとの調整をかける前の色を見る
         var p = project
         for i in p.tracks.indices where i > l.track { p.tracks[i].isHidden = true }
-        p.update(selection) { $0.color.bands = ColorBands(); $0.color.hue = 0; $0.color.fade = 0 }
+        p.update(selection) { $0.color.bands = ColorBands(); $0.color.hue = 0; $0.color.fade = 0; $0.film = nil; $0.lutPath = nil }
         let s = p.settings.size, k = 480 / max(s.width, s.height), frame = playhead
         Task {
             guard let image = try? await Exporter.still(p, frame: frame, size: CGSize(width: (s.width * k / 2).rounded() * 2, height: (s.height * k / 2).rounded() * 2)), let color = ColorSampler.color(in: image, at: u) else { return }
@@ -558,7 +567,7 @@ import SwiftUI
 
 /// 左の棚からタイムラインへ渡す部品
 enum Part: Equatable {
-    case media([UUID]), title(String), transition(String), filter(String), effect(String), overlay(String), background(BackgroundSpec), adjustment, sound(String), music(String)
+    case media([UUID]), title(String), transition(String), filter(String), film(String), effect(String), overlay(String), background(BackgroundSpec), adjustment, sound(String), music(String)
 
     static let prefix = "koma-part:"
     /// ドラッグ中に受け渡す文字列
@@ -568,6 +577,7 @@ enum Part: Equatable {
         case .title(let s): "title|" + s
         case .transition(let s): "transition|" + s
         case .filter(let s): "filter|" + s
+        case .film(let s): "film|" + s
         case .effect(let s): "effect|" + s
         case .overlay(let s): "overlay|" + s
         case .sound(let s): "sound|" + s
@@ -586,6 +596,7 @@ enum Part: Equatable {
         case "title": self = .title(p[1])
         case "transition": self = .transition(p[1])
         case "filter": self = .filter(p[1])
+        case "film": self = .film(p[1])
         case "effect": self = .effect(p[1])
         case "overlay": self = .overlay(p[1])
         case "sound": self = .sound(p[1])

@@ -509,7 +509,7 @@ struct ColorSection: View {
         Group2("フィルター") {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Button(Filters.preset(c.filterID)?.label ?? "選ぶ") { editor.tab = .filters }.buttonStyle(QuietButton(wide: true))
+                    Button(Filters.preset(c.filterID)?.label ?? "選ぶ") { editor.tab = .filters; editor.showsFilms = false }.buttonStyle(QuietButton(wide: true))
                     if c.filterID != nil { Button("外す") { editor.change("フィルター", merging: false) { $0.filterID = nil } }.buttonStyle(QuietButton()) }
                 }
                 if c.filterID != nil {
@@ -522,6 +522,7 @@ struct ColorSection: View {
                 }
             }
         }
+        FilmSection(c: c)
         if editor.selectedClips.contains(where: { editor.project.mediaItem(for: $0) != nil }) { MatchSection(c: c) }
         Group2("色の調整", isChanged: isChanged(Self.basic.map(\.path)), reset: { reset(Self.basic.map(\.path)) }) { rows(Self.basic) }
         CurveSection(c: c)

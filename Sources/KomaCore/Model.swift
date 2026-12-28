@@ -463,6 +463,7 @@ public struct Clip: Identifiable, Codable, Equatable, Sendable {
     public var filterAmount = 1.0
     public var lutPath: String?
     public var lutAmount = 1.0
+    public var film: FilmLook?
     public var effects: [EffectInstance] = []
     public var mask = MaskSpec()
     public var chromaKey = ChromaKeySpec()

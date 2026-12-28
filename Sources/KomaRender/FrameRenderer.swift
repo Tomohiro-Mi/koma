@@ -307,11 +307,13 @@ public final class FrameRenderer: @unchecked Sendable {
         let t = frame / Double(plan.project.fps)
         image = grade(image, clip.look(), time: t, size: size)
         if let path = clip.lutPath, clip.lutAmount > 0, let table = LUTStore.shared.table(path) {
-            let cube = CIFilter.colorCubeWithColorSpace()
-            cube.inputImage = image; cube.cubeDimension = Float(table.size); cube.cubeData = table.data; cube.colorSpace = ColorSpaces.srgb
-            if let out = cube.outputImage {
-                image = clip.lutAmount >= 0.999 ? out : image.applyingFilter("CIDissolveTransition", parameters: ["inputTargetImage": out, "inputTime": clip.lutAmount])
-            }
+            image = cube(image, table, clip.lutAmount)
+        }
+        if let f = clip.film {
+            // 縁や角丸のある札は、そのままの形で揺らす。画面いっぱいの絵は、端が見えないよう少しだけ大きくする。
+            let isShape = switch clip.content { case .title, .overlay: true; default: false }
+            let isCard = isShape || clip.cornerRadius > 0 || clip.borderWidth > 0 || clip.removesBackground
+            image = film(image, f, time: t, size: size, isCard: isCard)
         }
         for e in clip.effects where e.isEnabled { image = effect(e, image, plan: plan, time: t, size: size) }
         if clip.mask.shape != .none, let k = Kernels.kernel("shapeMask") as? CIColorKernel {
@@ -320,6 +322,50 @@ public final class FrameRenderer: @unchecked Sendable {
             let geo = CIVector(x: size.width * (0.5 + m.x), y: size.height * (0.5 - m.y), z: m.size, w: m.rotation * .pi / 180)
             let extent = image.extent.isInfinite ? canvas : image.extent.union(canvas)
             image = k.apply(extent: extent, arguments: [image, index, geo, m.feather, m.isInverted ? 1.0 : 0.0, CIVector(x: size.width, y: size.height)]) ?? image
+        }
+        return image
+    }
+
+    private func cube(_ image: CIImage, _ table: LUTStore.Table, _ amount: Double) -> CIImage {
+        let f = CIFilter.colorCubeWithColorSpace()
+        f.inputImage = image; f.cubeDimension = Float(table.size); f.cubeData = table.data; f.colorSpace = ColorSpaces.srgb
+        guard let out = f.outputImage else { return image }
+        return amount >= 0.999 ? out : image.applyingFilter("CIDissolveTransition", parameters: ["inputTargetImage": out, "inputTime": amount])
+    }
+
+    /// 光のにじみとちらつき → 色 → 粒子 → 揺れ の順にかける
+    public func film(_ input: CIImage, _ f: FilmLook, time: Double, size: CGSize, isCard: Bool = false) -> CIImage {
+        guard let stock = Films.stock(f.stock), !input.extent.isInfinite, !input.extent.isEmpty else { return input }
+        var image = input
+        let e = image.extent, unit = min(size.width, size.height), step = (time * stock.rate + 0.001).rounded(.down)
+        /// コマごとに変わる -1…1 の値
+        func jitter(_ seed: Double) -> Double { let v = sin(step * 12.9898 + seed * 78.233) * 43758.5453; return (v - v.rounded(.down)) * 2 - 1 }
+        let light = 1 + f.flicker * (0.13 * jitter(1) + 0.07 * sin(time * 9.1))
+        if f.halation > 0.001 || f.flicker > 0.001, let glow = Kernels.kernel("filmGlow") as? CIColorKernel, let expose = Kernels.kernel("filmExpose") as? CIColorKernel {
+            var near = CIImage(color: .clear).cropped(to: e), wide = near
+            if f.halation > 0.001, let bright = glow.apply(extent: e, arguments: [image]) {
+                // ぼけた絵なので、縮めて計算しても見た目は変わらない
+                func soft(_ sigma: Double) -> CIImage {
+                    let k = min(1, 2.5 / sigma)
+                    return bright.clampedToExtent().transformed(by: CGAffineTransform(scaleX: k, y: k), highQualityDownsample: true)
+                        .applyingGaussianBlur(sigma: sigma * k).transformed(by: CGAffineTransform(scaleX: 1 / k, y: 1 / k)).cropped(to: e)
+                }
+                near = soft(max(0.5, unit * 0.007)); wide = soft(max(1, unit * 0.028))
+            }
+            image = expose.apply(extent: e, arguments: [image, near, wide, f.halation, light]) ?? image
+        }
+        if f.amount > 0.001, let t = LUTStore.shared.film(f) { image = cube(image, t, f.amount) }
+        if f.grain > 0.001, let k = Kernels.kernel("filmGrain") as? CIColorKernel {
+            image = k.apply(extent: e, arguments: [image, f.grain, unit / 1080 * (1.1 + f.grainSize * 3.4), stock.isMono ? 1.0 : 0.0, step.truncatingRemainder(dividingBy: 997)]) ?? image
+        }
+        if f.weave > 0.001 {
+            // ゆっくりした流れに、コマごとの小さなずれを足す
+            let reach = unit * 0.007 * f.weave
+            let dx = reach * (0.55 * sin(time * 2.3) + 0.2 * sin(time * 5.9 + 1) + 0.25 * jitter(2)), dy = reach * (0.35 * sin(time * 1.7 + 2) + 0.2 * sin(time * 6.7) + 0.45 * jitter(3))
+            var m = CGAffineTransform(translationX: e.midX + dx, y: e.midY + dy)
+            if !isCard { let z = 1 + 2 * (reach + 1) / min(e.width, e.height); m = m.scaledBy(x: z, y: z) }
+            image = image.transformed(by: m.translatedBy(x: -e.midX, y: -e.midY))
+            if !isCard { image = image.cropped(to: e) }
         }
         return image
     }

@@ -266,32 +266,50 @@ struct TransitionShelf: View {
 
 struct FilterShelf: View {
     @Environment(Editor.self) private var editor
-    private var groups: [(String, [FilterPreset])] {
-        var order: [String] = [], map: [String: [FilterPreset]] = [:]
-        for f in Filters.all { if map[f.category] == nil { order.append(f.category) }; map[f.category, default: []].append(f) }
+    private static func grouped<T>(_ list: [T], _ name: (T) -> String) -> [(String, [T])] {
+        var order: [String] = [], map: [String: [T]] = [:]
+        for f in list { if map[name(f)] == nil { order.append(name(f)) }; map[name(f), default: []].append(f) }
         return order.map { ($0, map[$0]!) }
     }
+    private static let filters = grouped(Filters.all) { $0.category }, films = grouped(Films.all) { $0.group }
+    nonisolated private static let size = CGSize(width: 224, height: 126)
     /// 選んでいるクリップの絵で見本を出す
     private var sample: MediaItem? { (editor.single ?? editor.project.mainTrack?.clip(at: editor.playhead)).flatMap { editor.project.mediaItem(for: $0) }.flatMap { $0.kind == .photo ? $0 : nil } }
+    /// 見本の枠に合わせた写真
+    nonisolated private static func base(_ m: MediaItem?) -> CIImage? {
+        m.flatMap { ImageStore.shared.image($0.path, maxPixel: 256) }.map { i in
+            let k = max(size.width / i.extent.width, size.height / i.extent.height)
+            return i.transformed(by: CGAffineTransform(scaleX: k, y: k)).transformed(by: CGAffineTransform(translationX: (size.width - i.extent.width * k) / 2, y: (size.height - i.extent.height * k) / 2)).cropped(to: CGRect(origin: .zero, size: size))
+        }
+    }
     var body: some View {
-        let m = sample, current = editor.selectedClips.first?.filterID
-        ScrollView {
-            HStack {
-                Button("フィルターなし") { editor.applyFilter(nil, to: editor.selection) }.buttonStyle(QuietButton()).disabled(editor.selection.isEmpty)
-                Button("LUT を読み込む") { pickLUT() }.buttonStyle(QuietButton()).disabled(editor.selection.isEmpty)
-                Spacer()
-            }.padding(12)
-            Shelf(groups: groups) { f in
-                PartTile(part: .filter(f.id), label: f.label, isOn: current == f.id) {
-                    LiveTile(key: "filter/\(f.id)/\(m?.path ?? "")", still: 0, length: 0.1, fps: 4) { _ in
-                        let s = CGSize(width: 224, height: 126)
-                        return PreviewRenderer.filter(f.id, size: s, base: m.flatMap { ImageStore.shared.image($0.path, maxPixel: 256) }.map { i in
-                            let k = max(s.width / i.extent.width, s.height / i.extent.height)
-                            return i.transformed(by: CGAffineTransform(scaleX: k, y: k)).transformed(by: CGAffineTransform(translationX: (s.width - i.extent.width * k) / 2, y: (s.height - i.extent.height * k) / 2)).cropped(to: CGRect(origin: .zero, size: s))
-                        })
+        let m = sample, c = editor.selectedClips.first
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Button("フィルター") { editor.showsFilms = false }.buttonStyle(QuietButton(isOn: !editor.showsFilms, wide: true)).accessibilityAddTraits(editor.showsFilms ? [] : .isSelected)
+                Button("フィルム") { editor.showsFilms = true }.buttonStyle(QuietButton(isOn: editor.showsFilms, wide: true)).accessibilityAddTraits(editor.showsFilms ? .isSelected : [])
+            }.padding(.horizontal, 12).padding(.top, 12)
+            ScrollView {
+                if editor.showsFilms {
+                    HStack { Button("フィルムなし") { editor.applyFilm(nil, to: editor.selection) }.buttonStyle(QuietButton()).disabled(editor.selection.isEmpty); Spacer() }.padding(12)
+                    Shelf(groups: Self.films) { f in
+                        PartTile(part: .film(f.id), label: f.label, isOn: c?.film?.stock == f.id) {
+                            LiveTile(key: "film/\(f.id)/\(m?.path ?? "")", size: Self.size, still: 0, length: 1.5, fps: 12) { PreviewRenderer.film(f.id, time: $0, size: Self.size, base: Self.base(m)) }
+                        }.help(f.note)
+                    }
+                } else {
+                    HStack {
+                        Button("フィルターなし") { editor.applyFilter(nil, to: editor.selection) }.buttonStyle(QuietButton()).disabled(editor.selection.isEmpty)
+                        Button("LUT を読み込む") { pickLUT() }.buttonStyle(QuietButton()).disabled(editor.selection.isEmpty)
+                        Spacer()
+                    }.padding(12)
+                    Shelf(groups: Self.filters) { f in
+                        PartTile(part: .filter(f.id), label: f.label, isOn: c?.filterID == f.id) {
+                            LiveTile(key: "filter/\(f.id)/\(m?.path ?? "")", size: Self.size, still: 0, length: 0.1, fps: 4) { _ in PreviewRenderer.filter(f.id, size: Self.size, base: Self.base(m)) }
+                        }
                     }
                 }
-            }
+            }.id(editor.showsFilms)
         }
     }
     private func pickLUT() {

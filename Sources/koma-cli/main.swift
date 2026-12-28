@@ -57,12 +57,17 @@ case "sheet":
     case "transitions": sheet(Catalog.transitions.flatMap { t in [0.3, 0.6].map { (t.label + " \($0)", PreviewRenderer.transition(t.id, progress: at ?? $0, size: s)) } }, columns: 8, cell: s, to: out)
     case "effects": sheet(Catalog.effects.map { ($0.label, PreviewRenderer.effect($0.id, time: at ?? 1.03, size: s)) }, columns: 6, cell: s, to: out)
     case "filters": sheet([("元の画像", PreviewRenderer.filter(nil, size: s))] + Filters.all.map { ($0.label, PreviewRenderer.filter($0.id, size: s)) }, columns: 6, cell: s, to: out)
+    case "films":
+        let photo = option("photo").flatMap { CIImage(contentsOf: URL(fileURLWithPath: $0)) }.map { i in
+            let k = max(s.width / i.extent.width, s.height / i.extent.height); return i.transformed(by: CGAffineTransform(scaleX: k, y: k), highQualityDownsample: true).cropped(to: CGRect(origin: .zero, size: s))
+        }
+        sheet([("元の画像", PreviewRenderer.film(nil, size: s, base: photo))] + Films.all.map { ($0.label, PreviewRenderer.film($0.id, time: at ?? 0, size: s, base: photo)) }, columns: 6, cell: s, to: out)
     case "overlays": sheet(Catalog.overlays.map { ($0.label, PreviewRenderer.overlay($0.id, time: at ?? 2.4, size: s)) }, columns: 5, cell: s, to: out)
     case "titles":
         let big = CGSize(width: 320, height: 180)
         sheet(TitlePresets.all.map { p in (p.label, PreviewRenderer.title(p.spec, time: at ?? p.seconds * 0.72, duration: p.seconds, size: big)) }, columns: 6, cell: big, to: out)
     case "backgrounds": sheet(BackgroundSpec.Style.allCases.map { ($0.label, FrameRenderer.shared.background(BackgroundSpec($0, RGBA(hex: "#FFD84D"), RGBA(hex: "#FF7A59")), size: s, time: 1)) }, columns: 5, cell: s, to: out)
-    default: fail("種類: scenes transitions effects filters overlays titles backgrounds")
+    default: fail("種類: scenes transitions effects filters films overlays titles backgrounds")
     }
 case "samples":
     // koma-cli samples <フォルダー> [--photos n] [--movies n]
@@ -70,7 +75,7 @@ case "samples":
     do { try await SampleMedia.make(in: folder, photos: option("photos").flatMap(Int.init) ?? 36, movies: option("movies").flatMap(Int.init) ?? 6) } catch { fail("失敗: \(error)") }
     print(folder.path)
 case "catalog":
-    print("テンプレート \(ProjectTemplates.all.count)、テーマ \(Themes.all.count)、題字 \(TitlePresets.all.count)、切り替え \(Catalog.transitions.count)、フィルター \(Filters.all.count)、エフェクト \(Catalog.effects.count)、飾り \(Catalog.overlays.count)、BGM \(Music.styles.count)、効果音 \(SoundEffects.all.count)")
+    print("テンプレート \(ProjectTemplates.all.count)、テーマ \(Themes.all.count)、題字 \(TitlePresets.all.count)、切り替え \(Catalog.transitions.count)、フィルター \(Filters.all.count)、フィルム \(Films.all.count)、エフェクト \(Catalog.effects.count)、飾り \(Catalog.overlays.count)、BGM \(Music.styles.count)、効果音 \(SoundEffects.all.count)")
 case "icon":
     // koma-cli icon <file.iconset>
     guard arguments.count > 1 else { fail("保存先を指定してください") }
@@ -118,6 +123,15 @@ case "match":
     let out = option("out") ?? arguments[1]
     do { try ProjectFile.save(p, to: URL(fileURLWithPath: out)) } catch { fail("\(error)") }
     print(out, String(format: "%d クリップを調べて %.1f 秒", found.count, Date().timeIntervalSince(begin)))
+case "film":
+    // koma-cli film <file.koma> <フィルム|none> [--out 保存先.koma] — メインの写真と動画にフィルムをかける
+    guard arguments.count > 2, var p = try? ProjectFile.load(URL(fileURLWithPath: arguments[1])) else { fail("使い方: koma-cli film <file.koma> <\(Films.all.map(\.id).joined(separator: "|"))|none>") }
+    let stock = Films.stock(arguments[2])
+    if stock == nil, arguments[2] != "none" { fail("フィルムの種類: \(Films.all.map(\.id).joined(separator: " "))") }
+    p.applyFilm(stock.map(FilmLook.init))
+    let out = option("out") ?? arguments[1]
+    do { try ProjectFile.save(p, to: URL(fileURLWithPath: out)) } catch { fail("\(error)") }
+    print(out)
 case "frames":
     // koma-cli frames <file.koma> --out 一覧.png [--count 24]
     guard arguments.count > 1, let p = try? ProjectFile.load(URL(fileURLWithPath: arguments[1])) else { fail("開けません") }
@@ -139,6 +153,7 @@ default:
     print("""
     koma-cli templates                                   テンプレートの一覧
     koma-cli auto <テンプレート> [素材フォルダー] --out 保存先.koma
+    koma-cli film <file.koma> <フィルム>                  メイン全体にフィルムをかける
     koma-cli render <file.koma> --out 動画.mp4 [--short 1080] [--format h264|hevc|prores|gif|audio]
     koma-cli frames <file.koma> --out 一覧.png            コマの一覧
     koma-cli samples <フォルダー>                          お試し用の素材を作る

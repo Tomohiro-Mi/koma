@@ -91,6 +91,8 @@ enum Kernels {
       return v;
     }
     static inline float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+    static inline float3 tolinear(float3 c) { return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045); }
+    static inline float3 todisplay(float3 c) { return select(1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308); }
     // 灰色の軸を中心に色を回す
     static inline float3 turn(float3 c, float a) { float3 k = float3(0.57735); return c * cos(a) + cross(k, c) * sin(a) + k * dot(k, c) * (1.0 - cos(a)); }
     // 色の調整の仕上げ（色相の回転と色あせ）
@@ -198,6 +200,33 @@ enum Kernels {
         c += n * grain * 0.2 * s.a * (0.35 + 0.65 * (1.0 - abs(l * 2.0 - 1.0)));
       }
       return float4(clamp(c, 0.0, s.a), s.a);
+    }
+    // フィルムの、光のにじみと粒子。にじみは光の量（線形）で足す。
+    [[stitchable]] float4 filmGlow(coreimage::sample_t s) {
+      if (s.a <= 0.0) return float4(0.0);
+      float3 c = tolinear(clamp(s.rgb / s.a, 0.0, 1.0)); float l = max(luma(c), max(c.r, max(c.g, c.b)) * 0.6);
+      return float4(c * smoothstep(0.30, 0.95, l) * s.a, s.a);
+    }
+    [[stitchable]] float4 filmExpose(coreimage::sample_t s, coreimage::sample_t near, coreimage::sample_t wide, float halo, float light) {
+      if (s.a <= 0.0) return s;
+      float3 c = tolinear(clamp(s.rgb / s.a, 0.0, 1.0)) * light;
+      // 光はフィルムの底で跳ね返り、いちばん奥の赤の層に強く、次に緑の層に戻る
+      float e = max(near.r, max(near.g, near.b)) * 0.75, f = max(wide.r, max(wide.g, wide.b)) * 0.5;
+      c += (float3(1.0, 0.20, 0.03) * e + float3(1.0, 0.32, 0.08) * f) * halo * (1.0 - smoothstep(0.35, 1.0, luma(c)));
+      return float4(todisplay(min(c, 1.0)) * s.a, s.a);
+    }
+    [[stitchable]] float4 filmGrain(coreimage::sample_t s, float amount, float cell, float mono, float step, coreimage::destination d) {
+      if (s.a <= 0.0) return s;
+      float3 c = clamp(s.rgb / s.a, 0.0, 1.0);
+      // 毎コマ違う所を読む。向きの違う2枚を重ねて、格子の並びを見えなくする。
+      float2 p = d.coord() / max(1.0, cell), o = float2(hash1(step * 1.37 + 0.5), hash1(step * 2.11 + 4.2)) * 211.0;
+      float2 a = rot(p, 0.46) + o, b = rot(p, 1.17) * 1.31 + o.yx + 57.0;
+      float g = vnoise(a) + vnoise(b) - 1.0; float3 n = float3(g);
+      if (mono < 0.5) n = g * 0.72 + 0.62 * (float3(vnoise(a + 31.7), vnoise(a + 73.1), vnoise(a + 119.3)) - 0.5);
+      // 粒は中間からやや暗い所で目立ち、真っ白と真っ黒では消える
+      float3 w = pow(c, 0.85) * (1.0 - c) * 3.2;
+      c += n * w * amount * 0.34 * min(1.0, 0.35 + 0.65 * cell);
+      return float4(clamp(c, 0.0, 1.0) * s.a, s.a);
     }
     [[stitchable]] float4 chroma(coreimage::sample_t s, float3 key, float tolerance, float softness, float spill) {
       if (s.a <= 0.0) return s;

@@ -55,6 +55,11 @@ public extension Project {
         for c in targets(ids) where c.mediaID != nil || c.isPlaceholder { update(c.id) { $0.filterID = id; $0.filterAmount = 1 } }
     }
 
+    /// フィルムを写真・動画・空き枠すべてにかける（nil で外す）
+    mutating func applyFilm(_ film: FilmLook?, ids: Set<UUID> = []) {
+        for c in targets(ids) where c.mediaID != nil || c.isPlaceholder { update(c.id) { $0.film = film } }
+    }
+
     /// 写真に寄り引きの動きを順番につける
     mutating func applyMotion(ids: Set<UUID> = []) {
         let list: [MotionPreset] = [.zoomIn, .panRight, .zoomOut, .panLeft, .diagonal, .panUp]

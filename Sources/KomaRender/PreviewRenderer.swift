@@ -15,6 +15,10 @@ public enum PreviewRenderer {
         let image = base ?? SampleScenes.image(4, size: size)
         return Filters.preset(id).map { FrameRenderer.shared.grade(image, $0.color, time: 0, size: size) } ?? image
     }
+    public static func film(_ id: String?, time: Double = 0, size: CGSize, base: CIImage? = nil, scene: Int = 4) -> CIImage {
+        let image = base ?? SampleScenes.image(scene, size: size)
+        return Films.stock(id).map { FrameRenderer.shared.film(image, FilmLook($0), time: time, size: size) } ?? image
+    }
     public static func overlay(_ id: String, time: Double, size: CGSize, scene: Int = 9) -> CIImage {
         let entry = Catalog.overlay(id)
         let base = SampleScenes.image(["fireworks", "bokeh", "sparkle"].contains(id) ? 8 : scene, size: size)

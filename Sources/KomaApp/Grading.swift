@@ -61,6 +61,43 @@ private struct MatchChooser: View {
     }
 }
 
+// MARK: フィルム
+
+/// フィルムで撮って焼き付けたような色と質感
+struct FilmSection: View {
+    let c: Clip
+    @Environment(Editor.self) private var editor
+    private func row(_ label: String, _ p: WritableKeyPath<FilmLook, Double>, _ initial: Double) -> some View {
+        ValueRow(label: label, value: Binding(get: { editor.selectedClips.first?.film?[keyPath: p] ?? initial }, set: { v in editor.change("フィルムの\(label)") { $0.film?[keyPath: p] = v } }), range: 0...1, initial: initial)
+    }
+    var body: some View {
+        let stock = Films.stock(c.film?.stock)
+        Group2("フィルム") {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Button(stock?.label ?? "選ぶ") { editor.tab = .filters; editor.showsFilms = true }.buttonStyle(QuietButton(wide: true))
+                    if c.film != nil { Button("外す") { editor.change("フィルムを外す", merging: false) { $0.film = nil } }.buttonStyle(QuietButton()) }
+                }
+                if let f = c.film, let stock {
+                    Text(stock.note + "。").font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
+                    Text("仕上げ").font(.system(size: 12)).foregroundStyle(Ink.dim)
+                    Chips(options: Films.prints.map { ($0.id, $0.label) }, selected: f.print) { id in editor.change("フィルムの仕上げ", merging: false) { $0.film?.print = id } }
+                    VStack(spacing: 3) {
+                        row("色の強さ", \.amount, 1)
+                        row("粒子", \.grain, stock.grain)
+                        row("粒の大きさ", \.grainSize, stock.grainSize)
+                        row("赤いにじみ", \.halation, stock.halation)
+                        row("揺れ", \.weave, stock.weave)
+                        row("ちらつき", \.flicker, stock.flicker)
+                    }
+                    if f != FilmLook(stock) { Button("このフィルムの初期値に戻す") { editor.change("フィルムを初期値に戻す", merging: false) { $0.film = FilmLook(stock) } }.buttonStyle(QuietButton(wide: true)) }
+                    if editor.single != nil { Button("メイン全体に同じフィルムをかける") { editor.edit("フィルムをまとめて") { $0.applyFilm(f) }; editor.toast = "メインの写真と動画すべてに「\(stock.label)」をかけました" }.buttonStyle(QuietButton(wide: true)) }
+                }
+            }
+        }
+    }
+}
+
 // MARK: トーンカーブ
 
 struct CurveSection: View {

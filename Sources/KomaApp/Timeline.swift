@@ -193,6 +193,7 @@ final class TimelineNSView: NSView {
             if abs(c.speed - 1) > 0.005 { notes.append(String(format: "%g倍", (c.speed * 100).rounded() / 100)) }
             if c.isReversed { notes.append("逆再生") }
             if let f = Filters.preset(c.filterID), r.height > 60 { notes.append(f.label) }
+            if let f = Films.stock(c.film?.stock), r.height > 60 { notes.append(f.label) }
             let label = NSMutableAttributedString(string: name, attributes: Self.small)
             if !notes.isEmpty { label.append(NSAttributedString(string: "  " + notes.joined(separator: " "), attributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor(hex: 0xFFD98A)])) }
             let w = min(label.size().width + 8, b.maxX - left)
