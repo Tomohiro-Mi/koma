@@ -81,7 +81,7 @@ public final class Exporter: @unchecked Sendable {
     public func run(_ project: Project, _ settings: ExportSettings, to url: URL, note: (@Sendable (String) -> Void)? = nil, progress: @escaping @Sendable (Double) -> Void) async throws {
         guard project.duration > 0 else { throw ExportError.empty }
         await CompositionBuilder.prepare(project, progress: note)
-        let refining = Task { if settings.format != .audio { await Refiner.run(project, progress: note) } }
+        let refining = Task { await Refiner.run(project, soundOnly: settings.format == .audio, progress: note) }
         lock.withLock { preparing = refining }
         await withTaskCancellationHandler { await refining.value } onCancel: { cancel() }
         if isStopped { throw ExportError.cancelled }
@@ -266,6 +266,7 @@ public final class Exporter: @unchecked Sendable {
     /// 音だけを読み出す（48kHz ステレオの連続した標本）
     public static func mixdown(_ project: Project) async throws -> [Float] {
         await CompositionBuilder.prepare(project)
+        await Refiner.run(project, soundOnly: true)
         let built = CompositionBuilder.build(project)
         guard let (_, out) = try Exporter().audioReader(built, CMTimeRange(start: .zero, duration: built.time)) else { return [] }
         var all: [Float] = []

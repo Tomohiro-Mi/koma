@@ -30,11 +30,14 @@ import SwiftUI
     /// 時間のかかる処理の名前と進み具合
     var busy: (text: String, progress: Double?)?
     let playback = Playback()
+    let narrator = Narrator()
+    /// 下見している素材
+    var source: SourcePreview?
     private(set) var recents: [Recent] = []
     /// 直近に使ったテンプレート（同じ素材で作り直すとき用）
     @ObservationIgnored var lastBuild: (template: ProjectTemplate, options: TemplateOptions, items: [MediaItem])?
 
-    enum Sheet: Identifiable { case export, wizard(String?), missing; var id: String { switch self { case .export: "export"; case .wizard: "wizard"; case .missing: "missing" } } }
+    enum Sheet: Identifiable { case export, wizard(String?), missing, versions; var id: String { switch self { case .export: "export"; case .versions: "versions"; case .wizard: "wizard"; case .missing: "missing" } } }
     struct Recent: Identifiable, Equatable { let url: URL; let name: String; let date: Date; var id: String { url.path } }
 
     // MARK: 取り消し
@@ -48,6 +51,7 @@ import SwiftUI
 
     /// すべての変更はここを通る。merging が同じ操作は、続けて行うあいだ1回分にまとめる。
     func edit(_ name: String, merging: Bool = false, _ body: (inout Project) -> Void) {
+        guard !narrator.isBusy else { toast = "録音を終えてから操作してください"; return }
         var next = project
         body(&next)
         guard next != project else { return }
@@ -60,8 +64,8 @@ import SwiftUI
         project = next; revision += 1
         changed()
     }
-    func undo() { guard let s = undoStack.popLast() else { return }; redoStack.append(Step(name: s.name, project: project, selection: selection)); restore(s) }
-    func redo() { guard let s = redoStack.popLast() else { return }; undoStack.append(Step(name: s.name, project: project, selection: selection)); restore(s) }
+    func undo() { guard !narrator.isBusy, let s = undoStack.popLast() else { return }; redoStack.append(Step(name: s.name, project: project, selection: selection)); restore(s) }
+    func redo() { guard !narrator.isBusy, let s = redoStack.popLast() else { return }; undoStack.append(Step(name: s.name, project: project, selection: selection)); restore(s) }
     private func restore(_ s: Step) { lastEdit = nil; project = s.project; revision += 1; selection = s.selection; pickedTransition = nil; changed() }
 
     private func changed() {
@@ -86,7 +90,7 @@ import SwiftUI
     private(set) var hasUnsaved = false
 
     func open(_ p: Project, url: URL? = nil) {
-        saveNow()
+        saveNow(); keepVersion(force: true); narrator.close(self); closePreview()
         project = p; self.url = url ?? Self.free(p.name)
         undoStack = []; redoStack = []; lastEdit = nil; selection = []; pickedTransition = nil; isOpen = true; tab = .media
         revision += 1
@@ -97,10 +101,13 @@ import SwiftUI
     }
 
     func open(file: URL) {
-        do { open(try ProjectFile.load(file), url: file) } catch { toast = "「\(file.lastPathComponent)」を開けませんでした。\(error.localizedDescription)"; refreshRecents() }
+        do { open(try ProjectFile.load(file), url: file); keepVersion(force: true) } catch {
+            if case ProjectFile.LoadError.unreadable = error, rescue(file) { return }
+            toast = "「\(file.lastPathComponent)」を開けませんでした。\(error.localizedDescription)"; refreshRecents()
+        }
     }
 
-    func closeProject() { saveNow(); playback.close(); isOpen = false; selection = []; isPickingColor = false; refreshRecents() }
+    func closeProject() { narrator.close(self); closePreview(); saveNow(); keepVersion(force: true); playback.close(); isOpen = false; selection = []; isPickingColor = false; refreshRecents() }
 
     /// 同じ名前のファイルがあれば番号を付ける（既存のものは上書きしない）
     static func free(_ name: String) -> URL {
@@ -118,12 +125,14 @@ import SwiftUI
     func saveNow() {
         saveTask?.cancel()
         guard isOpen, hasUnsaved, let url else { return }
-        do { try ProjectFile.save(project, to: url); hasUnsaved = false; Self.remember(url) } catch { toast = "保存できませんでした。\(error.localizedDescription)" }
+        do { try ProjectFile.save(project, to: url); hasUnsaved = false; Self.remember(url); keepVersion() } catch { toast = "保存できませんでした。\(error.localizedDescription)" }
     }
     func saveCopy() {
         let panel = NSSavePanel(); panel.nameFieldStringValue = project.name + ".koma"; panel.directoryURL = Self.folder
         guard let u = panel.ask() else { return }
-        do { try ProjectFile.save(project, to: u); toast = "「\(u.lastPathComponent)」に書き出しました" } catch { toast = "保存できませんでした。\(error.localizedDescription)" }
+        // 写しは別の動画として扱い、前の状態の記録が混ざらないようにする
+        var copy = project; copy.id = UUID()
+        do { try ProjectFile.save(copy, to: u); toast = "「\(u.lastPathComponent)」に書き出しました" } catch { toast = "保存できませんでした。\(error.localizedDescription)" }
     }
     func rename(_ name: String) { let n = name.trimmingCharacters(in: .whitespacesAndNewlines); if !n.isEmpty { edit("名前の変更") { $0.name = n } } }
 
@@ -183,7 +192,12 @@ import SwiftUI
         project.media[i].focusX = m.focusX; project.media[i].focusY = m.focusY
         if project.media[i].beatMap == nil { project.media[i].beatMap = m.beatMap }
         hasUnsaved = true; revision += 1
+        // まとめてある所へ写真を足したときは、新しい分も組に入れる
+        if analyzing == 0, project.hasStacks, project.media.contains(where: { $0.kind == .photo && !stacked.contains($0.id) }) { groupSimilar(quietly: true) }
+        if analyzing == 0 { stacked = Set(project.media.map(\.id)) }
     }
+    /// 似た写真を調べ終えた範囲
+    @ObservationIgnored private var stacked: Set<UUID> = []
 
     func removeMedia(_ ids: Set<UUID>) {
         edit("素材の削除") { p in
@@ -211,6 +225,7 @@ import SwiftUI
     /// 素材をクリップにする。写真は 3 秒、長い動画は見どころを中心に取る。
     func clip(for m: MediaItem, at start: Int) -> Clip {
         var c = Clip(content: .media(m.id), start: start, duration: frames(m.kind == .photo ? 3 : m.duration), name: m.name)
+        if m.kind != .photo, m.hasUseRange { let r = m.useRange; c.sourceStart = r.lowerBound; c.duration = max(1, Int(((r.upperBound - r.lowerBound) * Double(project.fps) + 0.001).rounded(.down))) }
         c.focusX = m.focusX ?? 0.5; c.focusY = m.focusY ?? 0.5
         if m.kind == .photo { c.motion = [.zoomIn, .zoomOut, .panLeft, .panRight][abs(m.id.hashValue) % 4]; c.motionAmount = 0.35 }
         let canvas = project.settings.aspect, a = m.aspect
@@ -219,7 +234,7 @@ import SwiftUI
         return c
     }
 
-    func addToTimeline(_ items: [MediaItem], at frame: Int? = nil, track: Int? = nil) {
+    func addToTimeline(_ items: [MediaItem], at frame: Int? = nil, track: Int? = nil, above: Bool = false) {
         guard !items.isEmpty else { return }
         var made: Set<UUID> = []
         edit("素材の追加") { p in
@@ -227,7 +242,8 @@ import SwiftUI
             let visual = items.filter { $0.kind != .audio }.map { clip(for: $0, at: frame ?? (p.mainTrack?.clips.last?.end ?? 0)) }
             let audio = items.filter { $0.kind == .audio }
             if !visual.isEmpty {
-                if track == nil || track == p.mainIndex { p.insertInMain(visual, at: frame ?? (p.mainTrack?.clips.last?.end ?? 0)) }
+                if above { var at = frame ?? 0; for var c in visual { c.start = at; p.place(c, onTrack: nil); at += c.duration } }
+                else if track == nil || track == p.mainIndex { p.insertInMain(visual, at: frame ?? (p.mainTrack?.clips.last?.end ?? 0)) }
                 else { var at = frame ?? 0; for var c in visual { c.start = at; p.place(c, onTrack: track); at += c.duration } }
                 made.formUnion(visual.map(\.id))
             }
@@ -485,6 +501,23 @@ import SwiftUI
         if made.isEmpty { toast = "切り離せる音がありません。音のある動画を選び、消音になっていないか確かめてください" } else { selection = made }
     }
 
+    /// クリップごとの音量差をそろえる。ids が空なら、BGM と効果音を除く全部。
+    func matchLevels(_ ids: Set<UUID> = []) {
+        guard busy == nil else { return }
+        let all = project.tracks.filter { !$0.isMuted }.flatMap(\.clips).filter { c in c.isEnabled && !c.audio.isMuted && project.mediaItem(for: c)?.hasAudio == true }
+        let targets = ids.isEmpty ? all.filter { $0.audio.role == .original || $0.audio.role == .voice } : all.filter { ids.contains($0.id) }
+        guard !targets.isEmpty else { toast = "音の入ったクリップがありません"; return }
+        busy = ("音の大きさを測っています", 0)
+        let p = project
+        Task {
+            let found = await LevelMatcher.match(p, ids: Set(targets.map(\.id))) { v in Task { @MainActor in if self.busy != nil { self.busy?.progress = v } } }
+            busy = nil
+            guard !found.isEmpty else { toast = "音が小さすぎるか、逆再生などで音の出ないクリップです"; return }
+            edit("音量差をそろえる") { p in for (id, g) in found { p.update(id) { $0.audio.level = g } } }
+            toast = "\(found.count) 個のクリップの音量差をそろえました"
+        }
+    }
+
     /// 色をそろえる。基準を渡せばその見た目に、渡さなければ全体のまんなかに寄せる。ids が空ならメイン全体。
     func matchColors(_ ids: Set<UUID> = [], to reference: UUID? = nil) {
         guard busy == nil else { return }
@@ -551,8 +584,10 @@ import SwiftUI
     }
 
     /// テンプレートから組み立てる
-    func build(_ t: ProjectTemplate, _ o: TemplateOptions, _ items: [MediaItem], replacing: Bool) {
-        lastBuild = (t, o, items)
+    func build(_ t: ProjectTemplate, _ o: TemplateOptions, _ all: [MediaItem], replacing: Bool) {
+        lastBuild = (t, o, all)
+        // 似た写真は代表だけを使い、残りは素材の棚にしまっておく
+        let items = all.filter { !$0.isStacked }
         Task {
             busy = ("タイムラインを組み立てています", nil)
             let made = await Task.detached(priority: .userInitiated) { () -> Project in
@@ -562,14 +597,18 @@ import SwiftUI
             }.value
             busy = nil; sheet = nil
             if replacing, isOpen {
+                keepVersion(force: true)
                 edit("テンプレートで作り直し") { p in
                     let extra = p.media.filter { m in !made.media.contains { $0.id == m.id } && !BuiltInAudio.isBuiltIn(m.path) }
                     p.settings = made.settings; p.tracks = made.tracks; p.markers = made.markers; p.media = made.media + extra
+                    let shown = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                    for i in p.media.indices { if let m = shown[p.media[i].id] { p.media[i].stackID = m.stackID; p.media[i].isStackTop = m.isStackTop } }
+                    p.media += all.filter { m in !p.media.contains { $0.id == m.id } }
                 }
                 selection = []; playback.seek(0)
             } else {
                 open(made)
-                let extra = items.filter { m in !made.media.contains { $0.id == m.id } }
+                let extra = all.filter { m in !made.media.contains { $0.id == m.id } }
                 if !extra.isEmpty { project.media += extra; hasUnsaved = true; saveNow() }
             }
         }

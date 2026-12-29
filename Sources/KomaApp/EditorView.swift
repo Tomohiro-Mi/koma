@@ -24,6 +24,8 @@ struct EditorView: View {
                             .overlay(alignment: .bottom) { if let t = editor.toast { ToastView(text: t).padding(.horizontal, 20).padding(.bottom, 24) } }
                         Transport(guides: $guides)
                     }.frame(minWidth: 320)
+                        .overlay(alignment: .bottom) { if editor.narrator.phase != .closed { NarrationBar().padding(.horizontal, 14).padding(.bottom, 52) } }
+                        .overlay { if let s = editor.source { SourceView(source: s).id(s.item.id) } }
                     Rectangle().fill(Ink.canvas).frame(width: 1)
                     InspectorView().frame(width: 314).clipped()
                 }
@@ -63,6 +65,7 @@ struct TopBar: View {
             TextField("名前", text: $name).textFieldStyle(.plain).font(.system(size: 13, weight: .semibold)).fixedSize().frame(maxWidth: 320, alignment: .leading).fixedSize(horizontal: true, vertical: false).onSubmit { editor.rename(name) }.onAppear { name = editor.project.name }.onChange(of: editor.project.name) { name = editor.project.name }
             Text(editor.hasUnsaved ? "保存しています" : "保存済み").font(.system(size: 11)).foregroundStyle(Ink.faint)
             Spacer()
+            IconButton(symbol: "clock.arrow.circlepath", name: "前の状態に戻す") { if !editor.narrator.isBusy { editor.saveNow(); editor.sheet = .versions } }
             IconButton(symbol: "arrow.uturn.backward", name: editor.undoName.map { "「\($0)」を取り消す" } ?? "取り消す", isEnabled: editor.undoName != nil) { editor.undo() }
             IconButton(symbol: "arrow.uturn.forward", name: editor.redoName.map { "「\($0)」をやり直す" } ?? "やり直す", isEnabled: editor.redoName != nil) { editor.redo() }
             Spacer().frame(width: 8)
@@ -126,6 +129,7 @@ struct TimelineBar: View {
             IconButton(symbol: "plus.square.on.square", name: "複製（Command + D）", isEnabled: !editor.selection.isEmpty) { editor.duplicate() }
             IconButton(symbol: "trash", name: "削除（Delete）", isEnabled: !none) { editor.deleteSelection() }
             sep
+            IconButton(symbol: "mic", name: "ナレーションを録る（Command + Shift + R）", isOn: editor.narrator.phase != .closed) { if editor.narrator.phase == .closed { editor.narrator.open(editor) } else if !editor.narrator.isBusy { editor.narrator.close(editor) } }
             IconButton(symbol: "flag", name: "マーカー（M）") { editor.toggleMarker() }
             IconButton(symbol: "arrow.right.and.line.vertical.and.arrow.left", name: "吸い付き（N）", isOn: editor.isSnapping) { editor.isSnapping.toggle() }
             IconButton(symbol: "rectangle.compress.vertical", name: "メインのすき間を自動で詰める", isOn: editor.project.isMagnetic) { editor.edit("すき間の自動詰め") { p in p.isMagnetic.toggle(); if p.isMagnetic { p.editingMain { _ in } } } }
@@ -144,6 +148,7 @@ struct TimelineBar: View {
                 Button("BGM を映像の長さに合わせる") { editor.edit("BGM の長さ") { $0.fitMusicToVideo() } }
                 Divider()
                 Button("話し声を字幕にする") { editor.transcribe() }
+                Button("音量差をそろえる") { editor.matchLevels(editor.selection) }
                 Button("無音を詰める") { editor.cutSilence() }
                 Button("字幕ファイル（SRT）を読み込む…") { SubtitleFiles.load(editor) }
                 Button("字幕を SRT で保存…") { SubtitleFiles.save(editor) }

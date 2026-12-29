@@ -149,6 +149,23 @@ public struct MediaItem: Identifiable, Codable, Equatable, Hashable, Sendable {
     /// 動画の見どころ（秒）
     public var highlight: Double?
     public var beatMap: BeatMap?
+    /// 下見で選んだ、使う範囲（秒）
+    public var useFrom: Double?
+    public var useTo: Double?
+    /// 似た写真の組。同じ番号のものが1組で、isStackTop のものが代表。
+    public var stackID: UUID?
+    public var isStackTop: Bool?
+    /// 組から外したもの。調べ直しても組に戻さない。
+    public var isLoose: Bool?
+
+    /// 組の中で代表に選ばれなかったもの
+    public var isStacked: Bool { stackID != nil && isStackTop != true }
+    /// 使う範囲。選んでいなければ全体。
+    public var useRange: ClosedRange<Double> {
+        let a = (useFrom ?? 0).clamped(to: 0...max(0, duration)), b = (useTo ?? duration).clamped(to: 0...max(0, duration))
+        return b > a ? a...b : 0...max(0, duration)
+    }
+    public var hasUseRange: Bool { useFrom != nil || useTo != nil }
 
     public init(kind: MediaKind, path: String, name: String, duration: Double = 0, width: Int = 0, height: Int = 0,
                 fps: Double = 0, hasAudio: Bool = false, createdAt: Date? = nil) {
@@ -472,10 +489,24 @@ public struct AudioSpec: Codable, Equatable, Hashable, Sendable {
     public var role: AudioRole = .original
     /// この音が鳴っている間、BGM を自動で下げる
     public var ducksMusic = false
+    /// 声を聞き取りやすくする処理。nil なら何もしない。
+    public var voice: VoiceCare?
+    /// クリップごとの音量差をそろえるための倍率。volume とは別にかける。
+    public var level: Double?
     public init() {}
 }
 
 /// 手ぶれ補正。ならし方は from…to 全体から決めるので、分けたクリップどうしでも絵がずれない。
+/// 声を聞き取りやすくする強さ（0…1）
+public struct VoiceCare: Codable, Equatable, Hashable, Sendable {
+    /// 雑音を減らす強さ
+    public var noise: Double
+    /// 声の輪郭を立て、大小の差をならす強さ
+    public var clarity: Double
+    public init(noise: Double = 0.8, clarity: Double = 0.4) { self.noise = noise; self.clarity = clarity }
+    public var isIdle: Bool { noise < 0.005 && clarity < 0.005 }
+}
+
 public struct Stabilization: Codable, Equatable, Hashable, Sendable {
     public var strength: Double
     /// 動きを調べる素材の範囲（秒）

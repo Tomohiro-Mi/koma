@@ -15,6 +15,8 @@ import SwiftUI
     private var refining: String?
     var status: String? { note ?? refining }
     var isLooping = false
+    /// 録音中のように、再生位置を動かしてはいけない間
+    @ObservationIgnored var isLocked = false
     var quality = Quality.saved { didSet { UserDefaults.standard.set(quality.rawValue, forKey: "previewQuality"); shownLook = nil; if let p = project { show(p) } } }
 
     enum Quality: Int, CaseIterable { case light = 360, normal = 540, high = 720, full = 1080
@@ -56,22 +58,23 @@ import SwiftUI
         frame = min(max(0, p.duration - 1), Int((t.seconds * Double(p.fps) + 0.001).rounded(.down)))
     }
     private func reachedEnd() {
-        if isLooping { seek(0); player.play() } else { isPlaying = false; frame = max(0, duration - 1) }
+        if isLooping, !isLocked { seek(0); player.play() } else { isPlaying = false; frame = max(0, duration - 1) }
     }
 
     // MARK: 操作
 
     func toggle() { isPlaying ? pause() : play() }
     func play() {
-        guard duration > 0 else { return }
+        guard duration > 0, !isLocked else { return }
         if frame >= duration - 1 { seek(0) }
         isPlaying = true
         player.play()
     }
-    func pause() { player.pause(); isPlaying = false }
+    func pause() { if isLocked { return }; player.pause(); isPlaying = false }
 
     /// 素早く動かしても固まらないよう、最後に頼まれた位置だけを追いかける
     func seek(_ f: Int) {
+        if isLocked { return }
         let to = min(max(0, f), max(0, duration))
         frame = to; target = to
         chase()
@@ -87,7 +90,7 @@ import SwiftUI
 
     // MARK: 反映
 
-    func close() { pause(); refiner?.task.cancel(); refiner = nil; refining = nil; worker?.cancel(); worker = nil; pending = nil; project = nil; built = nil; structure = nil; shownLook = nil; player.replaceCurrentItem(with: nil); frame = 0; note = nil }
+    func close() { isLocked = false; pause(); refiner?.task.cancel(); refiner = nil; refining = nil; worker?.cancel(); worker = nil; pending = nil; project = nil; built = nil; structure = nil; shownLook = nil; player.replaceCurrentItem(with: nil); frame = 0; note = nil }
 
     /// 続けて呼ばれても、いちばん新しい内容だけを反映する
     func show(_ p: Project) {

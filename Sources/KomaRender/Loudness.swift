@@ -1,13 +1,24 @@
 import Foundation
 
+/// 2次の音のフィルター（48kHz）
+struct Biquad {
+    let b0, b1, b2, a1, a2: Double
+    var z1 = 0.0, z2 = 0.0
+    init(_ b0: Double, _ b1: Double, _ b2: Double, _ a1: Double, _ a2: Double) { self.b0 = b0; self.b1 = b1; self.b2 = b2; self.a1 = a1; self.a2 = a2 }
+    mutating func run(_ x: Double) -> Double { let y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y }
+
+    static func highPass(_ f: Double, _ q: Double = 0.707) -> Biquad {
+        let w = 2 * .pi * f / 48000, a = sin(w) / (2 * q), c = cos(w), n = 1 + a
+        return Biquad((1 + c) / 2 / n, -(1 + c) / n, (1 + c) / 2 / n, -2 * c / n, (1 - a) / n)
+    }
+    static func peak(_ f: Double, _ db: Double, _ q: Double) -> Biquad {
+        let g = pow(10, db / 40), w = 2 * .pi * f / 48000, a = sin(w) / (2 * q), c = cos(w), n = 1 + a / g
+        return Biquad((1 + a * g) / n, -2 * c / n, (1 - a * g) / n, -2 * c / n, (1 - a / g) / n)
+    }
+}
+
 /// 放送・配信で使われる K 特性の音の大きさ（LUFS）を測る（ITU-R BS.1770、48kHz ステレオ）
 public struct LoudnessMeter {
-    private struct Biquad {
-        let b0, b1, b2, a1, a2: Double
-        var z1 = 0.0, z2 = 0.0
-        init(_ b0: Double, _ b1: Double, _ b2: Double, _ a1: Double, _ a2: Double) { self.b0 = b0; self.b1 = b1; self.b2 = b2; self.a1 = a1; self.a2 = a2 }
-        mutating func run(_ x: Double) -> Double { let y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y }
-    }
     private var shelf = [Biquad](repeating: Biquad(1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585), count: 2)
     private var high = [Biquad](repeating: Biquad(1, -2, 1, -1.99004745483398, 0.99007225036621), count: 2)
     /// 100 ミリ秒ごとの二乗和

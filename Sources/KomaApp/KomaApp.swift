@@ -42,7 +42,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private func key(_ e: NSEvent) -> Bool {
         guard editor.isOpen, editor.sheet == nil, NSApp.keyWindow?.attachedSheet == nil, NSApp.keyWindow === NSApp.mainWindow, !(NSApp.keyWindow?.firstResponder is NSText) else { return false }
         let flags = e.modifierFlags.intersection([.command, .option, .control, .shift])
+        if editor.narrator.isBusy {
+            // 録音中は、終えるかやめるかだけを受け付ける
+            guard flags.isEmpty else { return false }
+            if e.keyCode == 53 { editor.narrator.cancel(editor) } else if e.keyCode == 49, editor.narrator.phase == .recording { Task { await editor.narrator.stop(editor) } }
+            return true
+        }
+        if editor.source == nil, flags.subtracting(.shift) == .option, e.keyCode == 123 || e.keyCode == 124, let c = editor.single {
+            let d = (e.keyCode == 123 ? -1.0 : 1) * (flags.contains(.shift) ? 10 : 1) / Double(editor.project.fps)
+            editor.edit("使う場面", merging: true) { $0.slip(c.id, by: d) }; return true
+        }
         guard flags.isDisjoint(with: [.command, .control, .option]) else { return false }
+        if editor.source != nil, editor.sourceKey(e, shift: flags.contains(.shift)) { return true }
         let shift = flags.contains(.shift), play = editor.playback, step = shift ? 10 : 1
         switch e.keyCode {
         case 49: play.toggle()                                                  // スペース
@@ -96,6 +107,7 @@ struct RootView: View {
                 case .export: ExportView()
                 case .wizard(let id): WizardView(start: id, editor: editor)
                 case .missing: MissingView()
+                case .versions: VersionsView()
                 }
             }.environment(editor).preferredColorScheme(.dark).tint(Ink.mark)
         }
@@ -124,8 +136,9 @@ struct KomaCommands: Commands {
             Button("素材を読み込む…") { editor.pickFiles { editor.importMedia($0) } }.keyboardShortcut("i").disabled(!editor.isOpen)
         }
         CommandGroup(replacing: .saveItem) {
-            Button("保存") { editor.saveNow(); editor.toast = "保存しました" }.keyboardShortcut("s").disabled(!editor.isOpen)
+            Button("保存") { editor.saveNow(); editor.keepVersion(force: true); editor.toast = "保存しました" }.keyboardShortcut("s").disabled(!editor.isOpen)
             Button("別のファイルに保存…") { editor.saveCopy() }.keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!editor.isOpen)
+            Button("前の状態に戻す…") { if editor.isOpen, !editor.narrator.isBusy { editor.saveNow(); editor.sheet = .versions } }
             Button("書き出す…") { editor.playback.pause(); editor.sheet = .export }.keyboardShortcut("e").disabled(!editor.isOpen || editor.project.duration == 0)
         }
         CommandGroup(replacing: .undoRedo) {
@@ -148,8 +161,10 @@ struct KomaCommands: Commands {
             Button("グループを解く") { editor.group(false) }.keyboardShortcut("g", modifiers: [.command, .shift])
             Divider()
             Button("音を切り離す") { editor.detachAudio() }
+            Button("音量差をそろえる") { if editor.isOpen { editor.matchLevels(editor.selection) } }
             Button("無音を詰める") { editor.cutSilence() }
             Button("話し声を字幕にする") { editor.transcribe() }
+            Button("ナレーションを録る") { if editor.isOpen { editor.narrator.open(editor) } }.keyboardShortcut("r", modifiers: [.command, .shift])
         }
         CommandGroup(after: .toolbar) {
             Button("タイムラインを拡大") { NotificationCenter.default.post(name: .zoomTimeline, object: 1.4) }.keyboardShortcut("+")

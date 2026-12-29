@@ -152,7 +152,7 @@ private final class Assembler {
         if item.kind == .video, item.duration > 0 {
             let need = Double(c.duration) / Double(fps)
             if item.duration >= need {
-                c.sourceStart = ((item.highlight ?? item.duration / 2) - need / 2).clamped(to: 0...(item.duration - need))
+                c.sourceStart = ((item.hasUseRange ? (item.useRange.lowerBound + item.useRange.upperBound) / 2 : item.highlight ?? item.duration / 2) - need / 2).clamped(to: 0...(item.duration - need))
             } else {
                 c.speed = max(0.05, item.duration / need * 0.999)
             }

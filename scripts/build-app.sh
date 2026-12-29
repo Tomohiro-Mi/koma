@@ -32,6 +32,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>LSMinimumSystemVersion</key><string>26.0</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>映像を見ながらナレーションを録るために使います。録った声は Mac の中にだけ保存します。</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>話し声を字幕にするために使います。音声は Mac の中だけで処理します。</string>
 <key>CFBundleDocumentTypes</key><array><dict>
 <key>CFBundleTypeName</key><string>Koma の動画</string><key>CFBundleTypeRole</key><string>Editor</string><key>LSHandlerRank</key><string>Owner</string>

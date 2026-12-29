@@ -39,15 +39,17 @@ public enum Refiner {
     enum Need: Hashable {
         case smooth(path: String, name: String, base: String, range: ClosedRange<Double>, steps: Int, limit: Int)
         case motion(path: String, name: String, range: ClosedRange<Double>)
+        case voice(path: String, name: String, range: ClosedRange<Double>, care: VoiceCare)
         var id: String {
             switch self {
             case .smooth(_, _, let base, let r, let n, let limit): Smoother.key(base, r, n, limit)
             case .motion(let path, _, let r): "motion:\(path)#\(r)"
+            case .voice(let path, _, let r, let care): VoiceCleaner.key(path, r, care)
             }
         }
         var isReady: Bool {
             switch self {
-            case .smooth: AssetStore.shared.entry(id) != nil
+            case .smooth, .voice: AssetStore.shared.entry(id) != nil
             case .motion(let path, _, let r): MotionStore.shared.isReady(path, r)
             }
         }
@@ -58,9 +60,14 @@ public enum Refiner {
     private static func isFailed(_ id: String) -> Bool { lock.lock(); defer { lock.unlock() }; return failed.contains(id) }
     private static func fail(_ id: String) { lock.lock(); failed.insert(id); lock.unlock() }
 
-    /// near を渡すと、その位置に映るクリップだけを調べる
-    static func needs(_ p: Project, near: Int? = nil) -> [Need] {
+    /// near を渡すと、その位置に映る絵だけを調べる
+    static func needs(_ p: Project, near: Int? = nil, soundOnly: Bool = false) -> [Need] {
         var out: [Need] = []
+        // すぐ済む音のほうを先に用意する
+        if near == nil { for t in p.tracks { let w = t.kind == .video ? RenderPlan.windows(t) : []; for c in t.clips {
+            if let m = p.mediaItem(for: c), let v = CompositionBuilder.voice(c, m, t, w, p.fps) { out.append(.voice(path: m.path, name: m.name, range: v.range, care: v.care)) }
+        } } }
+        if !soundOnly {
         for t in p.videoTracks where !t.isHidden { let w = RenderPlan.windows(t); for c in t.clips where c.isEnabled {
             if let near, !CompositionBuilder.visible(c, w).contains(near) { continue }
             guard let m = p.mediaItem(for: c), m.kind == .video else { continue }
@@ -69,6 +76,7 @@ public enum Refiner {
             }
             if let r = motionRange(c, m, p.fps) { out.append(.motion(path: m.path, name: m.name, range: r)) }
         } }
+        }
         var seen: Set<String> = []
         return out.filter { seen.insert($0.id).inserted && !$0.isReady && !isFailed($0.id) }
     }
@@ -83,14 +91,18 @@ public enum Refiner {
     }
 
     /// 用意できたものは次に組み立てるときから使われる。途中でやめても、できた分は残る。
-    public static func run(_ p: Project, near: Int? = nil, progress: (@Sendable (String) -> Void)? = nil) async {
-        for n in needs(p, near: near) {
+    public static func run(_ p: Project, near: Int? = nil, soundOnly: Bool = false, progress: (@Sendable (String) -> Void)? = nil) async {
+        for n in needs(p, near: near, soundOnly: soundOnly) {
             if Task.isCancelled { return }
             do {
                 switch n {
                 case .smooth(let path, let name, let base, let r, let steps, let limit):
                     progress?("「\(name)」をなめらかにしています")
                     let url = try await Smoother.file(path, base, r, steps, limit) { progress?("「\(name)」をなめらかにしています \(Int($0 * 100))%") }
+                    await AssetStore.shared.load(n.id, url: url)
+                case .voice(let path, let name, let r, let care):
+                    progress?("「\(name)」の声を整えています")
+                    let url = try await VoiceCleaner.file(path, r, care) { progress?("「\(name)」の声を整えています \(Int($0 * 100))%") }
                     await AssetStore.shared.load(n.id, url: url)
                 case .motion(let path, let name, let r):
                     progress?("「\(name)」の揺れを調べています")
@@ -101,6 +113,12 @@ public enum Refiner {
                 fail(n.id)
             }
         }
+    }
+
+    /// 声を整えようとして、うまくいかなかったか
+    public static func voiceFailed(_ c: Clip, _ p: Project) -> Bool {
+        guard let m = p.mediaItem(for: c), let l = p.locate(c.id), let v = CompositionBuilder.voice(c, m, p.tracks[l.track], p.tracks[l.track].kind == .video ? RenderPlan.windows(p.tracks[l.track]) : [], p.fps) else { return false }
+        return isFailed(VoiceCleaner.key(m.path, v.range, v.care))
     }
 
     /// 揺れを調べる範囲。切り替えののりしろの分だけ前後に広げる。

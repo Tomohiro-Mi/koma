@@ -78,6 +78,7 @@ public enum CompositionBuilder {
                 if m.kind == .video, let s = smoothing(c, m, RenderPlan.windows(t), p) { h.combine(s.key); h.combine(AssetStore.shared.entry(s.key) != nil) }
                 h.combine(m.hasAudio && !c.audio.isMuted)
                 h.combine(AssetStore.shared.entry(m.path) != nil)
+                if let v = voice(c, m, t, RenderPlan.windows(t), p.fps) { let k = VoiceCleaner.key(m.path, v.range, v.care); h.combine(k); h.combine(AssetStore.shared.entry(k) != nil) }
                 if c.isReversed { h.combine(AssetStore.shared.entry(Reverser.key(m.path, reverseRange(c, m, RenderPlan.windows(t), p.fps))) != nil) }
             }
         }
@@ -127,9 +128,11 @@ public enum CompositionBuilder {
                         videoLanes[lane].add(c.id, r, segments(spans, fps: fps, url: s.asset.url, track: v.trackID))
                     }
                 }
-                if m.hasAudio, !c.audio.isMuted, !t.isMuted, !c.isReversed, let s = AssetStore.shared.entry(m.path), let a = s.audio {
+                if m.hasAudio, !c.audio.isMuted, !t.isMuted, !c.isReversed, var s = AssetStore.shared.entry(m.path), var a = s.audio {
+                    var map = SourceMap()
+                    if let v = voice(c, m, t, windows, fps), let e = AssetStore.shared.entry(VoiceCleaner.key(m.path, v.range, v.care)), let made = e.audio { s = e; a = made; map.base = v.range.lowerBound }
                     let lane = Lane.pick(&audioLanes, r)
-                    audioLanes[lane].add(c.id, r, segments(spans(c, r, fps: fps, media: s.audioRange, frame: 0.02, map: SourceMap(), isVideo: false), fps: fps, url: s.asset.url, track: a.trackID))
+                    audioLanes[lane].add(c.id, r, segments(spans(c, r, fps: fps, media: s.audioRange, frame: 0.02, map: map, isVideo: false), fps: fps, url: s.asset.url, track: a.trackID))
                     volumes[lane, default: []] += gains(c, t, project, r, windows, ducks)
                 }
             }
@@ -197,6 +200,12 @@ public enum CompositionBuilder {
         // 少しの調整で作り直さずに済むよう 2 秒刻みに広げる
         let lo = max(0, ((min(a, b)) / 2).rounded(.down) * 2), hi = min(m.duration, (max(a, b) / 2).rounded(.up) * 2)
         return lo...max(lo + 0.1, hi)
+    }
+
+    /// 声を整える必要があれば、その範囲と強さ
+    static func voice(_ c: Clip, _ m: MediaItem, _ t: Track, _ windows: [RenderPlan.Window], _ fps: Int) -> (range: ClosedRange<Double>, care: VoiceCare)? {
+        guard let v = c.audio.voice, !v.isIdle, m.hasAudio, !BuiltInAudio.isBuiltIn(m.path), c.isEnabled, !c.audio.isMuted, !t.isMuted, !c.isReversed, !c.isFrozen else { return nil }
+        return (VoiceCleaner.range(c, m, visible(c, windows), fps), v)
     }
 
     /// コマの間を作る必要があれば、そのもとになるファイルと範囲、1コマをいくつに分けるか
@@ -305,7 +314,7 @@ public enum CompositionBuilder {
         }
         let ducked = c.audio.role == .music
         if ducked { for d in ducks { ramp((d.lowerBound - 0.3) * fps, d.lowerBound * fps, 2); ramp(d.upperBound * fps, (d.upperBound + 0.6) * fps, 2) } }
-        let base = t.volume * p.masterVolume
+        let base = t.volume * p.masterVolume * (c.audio.level ?? 1)
         return marks.filter { $0 >= Double(r.lowerBound) && $0 <= Double(r.upperBound) }.sorted().map { f in
             var g = c.value(.volume, atLocal: f - start) * base
             if let w = enter { g *= sin(((f - Double(w.start)) / Double(w.end - w.start)).clamped(to: 0...1) * .pi / 2) } else { g *= ((f - start) / fadeIn).clamped(to: 0...1) }

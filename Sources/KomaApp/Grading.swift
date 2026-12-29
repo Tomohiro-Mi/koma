@@ -47,7 +47,7 @@ private struct MatchChooser: View {
         let list = (editor.project.mainTrack?.clips ?? []).filter { editor.project.mediaItem(for: $0) != nil && !editor.selection.contains($0.id) }
         VStack(alignment: .leading, spacing: 8) {
             Text(list.isEmpty ? "メイントラックに、ほかの写真や動画がありません。" : "どのクリップの色に合わせますか").font(.system(size: 12, weight: .semibold))
-            ScrollView {
+            SteadyScroll {
                 LazyVGrid(columns: Array(repeating: GridItem(.fixed(104), spacing: 6), count: 3), spacing: 6) {
                     ForEach(list) { c in
                         if let m = editor.project.mediaItem(for: c) {

@@ -180,6 +180,18 @@ struct ColorRow: View {
     }
 }
 
+/// 縦に送る欄。中身の幅を、スクロールバーの有無に関係なく一定に保つ。
+/// 幅で高さが変わる中身では、バーが出たり消えたりを繰り返して、配置が決まらなくなることがあるため。
+struct SteadyScroll<Content: View>: View {
+    @ViewBuilder let content: Content
+    var body: some View {
+        GeometryReader { g in
+            let bar = NSScroller.preferredScrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+            ScrollView { content.frame(width: max(0, g.size.width - bar), alignment: .top) }
+        }
+    }
+}
+
 /// 折り返して並べる小さな選択肢
 struct Chips<T: Hashable>: View {
     let options: [(T, String)]

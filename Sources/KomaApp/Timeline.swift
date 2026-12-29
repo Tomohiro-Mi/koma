@@ -267,7 +267,7 @@ final class TimelineNSView: NSView {
         }
         let lo = max(b.minX, headerWidth), hi = min(b.maxX, bounds.width)
         guard hi > lo, !w.isEmpty else { return }
-        let path = CGMutablePath(), step = 1.5, gain = min(1.6, c.audio.volume)
+        let path = CGMutablePath(), step = 1.5, gain = min(1.6, c.audio.volume * (c.audio.level ?? 1))
         var px = lo
         while px < hi {
             let l0 = (px - b.minX) / zoom, l1 = (px + step - b.minX) / zoom

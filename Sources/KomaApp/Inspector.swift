@@ -5,7 +5,7 @@ import SwiftUI
 struct InspectorView: View {
     @Environment(Editor.self) private var editor
     var body: some View {
-        ScrollView {
+        SteadyScroll {
             VStack(spacing: 0) {
                 if let t = editor.pickedTransition { TransitionInspector(id: t) }
                 else if editor.selection.isEmpty { ProjectInspector() }
@@ -98,9 +98,14 @@ struct QuickTools: View {
                 row("BGM を映像の長さに合わせる", "music.note") { editor.edit("BGM の長さ") { $0.fitMusicToVideo() } }
             }
             row("撮影日を入れる", "calendar.badge.plus") { editor.edit("撮影日") { $0.addDateCaptions(preset: "dateMinimal", ids: ids) } }
+            HStack(spacing: 6) {
+                row("音量差をそろえる", "speaker.wave.2") { editor.matchLevels(ids) }
+                if leveled { Button("外す") { editor.edit("音量差の調整を外す") { p in p.update(ids.isEmpty ? Set(p.tracks.flatMap(\.clips).map(\.id)) : ids) { $0.audio.level = nil } } }.buttonStyle(QuietButton()) }
+            }
             row("話し声を字幕にする", "captions.bubble") { editor.transcribe() }
         }
     }
+    private var leveled: Bool { (editor.selection.isEmpty ? editor.project.tracks.flatMap(\.clips) : editor.selectedClips).contains { $0.audio.level != nil } }
     private func row(_ t: String, _ symbol: String, _ a: @escaping () -> Void) -> some View { Button(action: a) { HStack { Image(systemName: symbol).frame(width: 16); Text(t); Spacer() } }.buttonStyle(QuietButton(wide: true)) }
     private func snap(_ ids: Set<UUID>) {
         var p = editor.project
@@ -487,6 +492,7 @@ struct TimeSection: View {
                 LengthRow()
                 if c.isFrozen { Text("1コマを止めて映しています").font(.system(size: 11)).foregroundStyle(Ink.dim) }
                 else if kinds.contains(where: { $0 != .photo }) {
+                    if editor.single != nil, let m = editor.project.mediaItem(for: c), m.kind != .photo, !BuiltInAudio.isBuiltIn(m.path), m.duration > c.sourceLength(fps: editor.project.fps) + 0.05 { SlipStrip(c: c, item: m) }
                     ValueRow(label: "速さ", value: Binding(get: { c.speed }, set: { v in let ids = editor.selection; editor.edit("速さ", merging: true) { p in for id in ids { p.setSpeed(id, v) } } }), range: 0.1...8, initial: 1, style: .times)
                     Chips(options: [0.25, 0.5, 1, 1.5, 2, 4].map { ($0, String(format: "%g倍", $0)) }, selected: c.speed) { v in let ids = editor.selection; editor.edit("速さ") { p in for id in ids { p.setSpeed(id, v) } } }
                     Text("速さの変化").font(.system(size: 12)).foregroundStyle(Ink.dim)
@@ -678,6 +684,7 @@ struct AudioSection: View {
     @Environment(Editor.self) private var editor
     private func fade(_ p: WritableKeyPath<Clip, Int>) -> Binding<Double> { Binding(get: { editor.project.seconds(editor.selectedClips.first?[keyPath: p] ?? 0) }, set: { v in let f = Int((v * Double(editor.project.fps)).rounded()); editor.change("フェード") { $0[keyPath: p] = min(f, $0.duration) } }) }
     var body: some View {
+        if c.audio.role != .music, let m = editor.project.mediaItem(for: c), m.hasAudio, !BuiltInAudio.isBuiltIn(m.path) { VoiceSection(c: c) }
         Group2("音") {
             VStack(alignment: .leading, spacing: 6) {
                 ValueRow(label: "音量", value: editor.bind(.volume), range: 0...3, initial: 1, key: editor.keyState(.volume))
@@ -700,4 +707,29 @@ struct AudioSection: View {
             }
         }
     }
+}
+
+struct VoiceSection: View {
+    let c: Clip
+    @Environment(Editor.self) private var editor
+    private func bind(_ p: WritableKeyPath<VoiceCare, Double>) -> Binding<Double> { Binding(get: { (editor.selectedClips.first?.audio.voice ?? VoiceCare())[keyPath: p] }, set: { v in editor.change("声の調整") { $0.audio.voice?[keyPath: p] = v } }) }
+    var body: some View {
+        Group2("声の聞き取りやすさ", isChanged: c.audio.voice != nil || c.audio.level != nil) {
+            VStack(alignment: .leading, spacing: 7) {
+                Toggle("声を聞き取りやすくする", isOn: Binding(get: { c.audio.voice != nil }, set: { on in editor.change("声を整える", merging: false) { $0.audio.voice = on ? $0.audio.voice ?? VoiceCare() : nil } })).toggleStyle(.checkbox).font(.system(size: 12))
+                if c.audio.voice != nil {
+                    ValueRow(label: "雑音を減らす", value: bind(\.noise), range: 0...1, initial: 0.8)
+                    ValueRow(label: "声をはっきり", value: bind(\.clarity), range: 0...1, initial: 0.4)
+                    if c.isReversed || c.isFrozen { note("逆再生や静止では、音は鳴りません") }
+                    else if Refiner.voiceFailed(c, editor.project) { Text("この音は処理できなかったため、元の音のまま鳴らしています").font(.system(size: 11)).foregroundStyle(Ink.warn).fixedSize(horizontal: false, vertical: true) }
+                    else { note("声だけを残すので、音楽や波の音も小さくなります。残したいときは「雑音を減らす」を弱めてください") }
+                }
+                HStack(spacing: 6) {
+                    Button(editor.single == nil ? "音量差をそろえる" : "聞きやすい音量にする") { editor.matchLevels(editor.selection) }.buttonStyle(QuietButton(wide: true))
+                    if let g = c.audio.level { Text(String(format: "%+.1f dB", 20 * log10(max(0.001, g)))).font(.system(size: 11).monospacedDigit()).foregroundStyle(Ink.dim); Button("外す") { editor.change("音量差の調整を外す", merging: false) { $0.audio.level = nil } }.buttonStyle(QuietButton()) }
+                }
+            }
+        }
+    }
+    private func note(_ s: String) -> some View { Text(s).font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true) }
 }

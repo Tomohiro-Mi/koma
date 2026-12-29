@@ -91,6 +91,7 @@ import ObjectiveC
         case "open": editor.open(file: URL(fileURLWithPath: String(line.dropFirst(5))))
         case "import": editor.importMedia([URL(fileURLWithPath: String(line.dropFirst(7)))])
         case "drop": WizardDraft.shared.load([URL(fileURLWithPath: String(line.dropFirst(5)))]); editor.sheet = .wizard(nil)
+        case "preview": if let m = editor.project.media.first(where: { $0.name.hasPrefix(a[1]) }) { editor.preview(m) } else { out.append("素材なし") }
         case "seek": editor.playback.seek(Int(n[0]))
         case "state":
             let p = editor.project

@@ -331,6 +331,15 @@ public extension Project {
         }
     }
 
+    /// 長さと位置を変えずに、使う場面だけを delta 秒ずらす。同じ場面の音を切り離してあれば、一緒にずらす。
+    mutating func slip(_ id: UUID, by delta: Double) {
+        guard let l = locate(id), !tracks[l.track].isLocked, let c = clip(id), let m = mediaItem(for: c), m.kind != .photo else { return }
+        let kind = tracks[l.track].kind
+        let mates = [c] + tracks.filter { !$0.isLocked && $0.kind != kind }.flatMap(\.clips).filter { ($0.mediaID == c.mediaID && $0.start == c.start && $0.duration == c.duration && $0.speed == c.speed && !$0.isFrozen && abs($0.sourceStart - c.sourceStart) < 0.001) }
+        let room = max(0, m.duration - c.sourceLength(fps: fps)), to = (c.sourceStart + delta).clamped(to: 0...room)
+        update(Set(mates.map(\.id))) { $0.sourceStart = to }
+    }
+
     /// 長さを直接指定する（写真・タイトル・動画の末尾トリム）
     mutating func setDuration(_ ids: Set<UUID>, _ duration: Int) {
         let ordered = tracks.flatMap(\.clips).filter { ids.contains($0.id) }.map(\.id)
@@ -534,7 +543,14 @@ public extension Project {
             c.isReversed = false
             c.isFrozen = false
             c.stabilization = nil
-            if item.kind == .video {
+            c.audio.level = nil
+            if item.hasUseRange, item.kind == .video {
+                // 下見で選んだ範囲があれば、その中から取る
+                let r = item.useRange, need = c.sourceLength(fps: fps)
+                if item.duration >= need {
+                    c.sourceStart = (r.upperBound - r.lowerBound >= need ? r.lowerBound : (r.lowerBound + r.upperBound - need) / 2).clamped(to: 0...(item.duration - need))
+                } else { c.speed = max(0.05, item.duration / (Double(c.duration) / Double(fps))) }
+            } else if item.kind == .video {
                 let need = c.sourceLength(fps: fps)
                 if item.duration >= need {
                     let center = item.highlight ?? item.duration / 2

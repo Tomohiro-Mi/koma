@@ -42,7 +42,7 @@ struct HomeView: View {
             if editor.recents.isEmpty {
                 Text("作った動画はここに並びます。右のテンプレートを選ぶと、写真を入れるだけで1本できます。").font(.system(size: 12)).foregroundStyle(Ink.faint).padding(.horizontal, 16).fixedSize(horizontal: false, vertical: true)
             }
-            ScrollView {
+            SteadyScroll {
                 LazyVStack(spacing: 2) { ForEach(editor.recents) { r in RecentRow(item: r) } }.padding(.horizontal, 8)
             }
             Spacer(minLength: 0)
@@ -59,7 +59,7 @@ struct HomeView: View {
             Text("どんな動画にしますか").font(.system(size: 20, weight: .bold)).foregroundStyle(Ink.text).padding(.horizontal, 24).padding(.top, 30)
             Text("写真や動画をこの画面に落とすか、テンプレートを選んでください。あとから全部変えられます。").font(.system(size: 12)).foregroundStyle(Ink.dim).padding(.horizontal, 24).padding(.top, 4)
             Chips(options: (["すべて"] + ProjectTemplates.categories).map { ($0, $0) }, selected: category) { category = $0 }.padding(.horizontal, 24).padding(.vertical, 14)
-            ScrollView {
+            SteadyScroll {
                 TemplateGrid(templates: shown, width: 216) { t in editor.sheet = .wizard(t.id) }.padding(.horizontal, 24).padding(.bottom, 24)
             }
         }
@@ -80,6 +80,7 @@ struct RecentRow: View {
         }.buttonStyle(.plain).onHover { hover = $0 }
             .contextMenu {
                 Button("Finder で表示") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+                Button("前の状態に戻す…") { editor.open(file: item.url); if editor.isOpen { editor.sheet = .versions } }
                 Button("ゴミ箱に入れる", role: .destructive) { editor.trash(item) }
             }
     }
@@ -144,6 +145,19 @@ struct KomaMark: View {
     var loading: String?
     var failed: [String] = []
     var analyzed = 0
+    /// 似た写真は、よく撮れた1枚だけを使う
+    var skipsSimilar = true
+    var chosen: [MediaItem] { skipsSimilar ? items : items.map { var m = $0; m.stackID = nil; m.isStackTop = nil; return m } }
+    @ObservationIgnored private var runs = 0
+    func stack() async {
+        runs += 1; let run = runs
+        let photos = items.filter { $0.kind == .photo && !$0.isMissing }
+        guard photos.count > 1 else { return }
+        loading = "似た写真を探しています"
+        let traits = await PhotoSense.traits(photos)
+        guard run == runs else { return }
+        PhotoStacks.apply(&items, traits); loading = nil
+    }
 
     func load(_ urls: [URL]) {
         Task {
@@ -156,9 +170,11 @@ struct KomaMark: View {
             await Analyzer.analyze(fresh) { m in Task { @MainActor in
                 self.analyzed += 1
                 if let i = self.items.firstIndex(where: { $0.id == m.id }) { self.items[i] = m }
-                self.loading = self.analyzed < fresh.count ? "写りのよいものを調べています（\(self.analyzed) / \(fresh.count)）" : nil
+                self.loading = self.analyzed < fresh.count ? "写りのよいものを調べています（\(self.analyzed) / \(fresh.count)）" : self.loading
             } }
-            if fresh.isEmpty { loading = nil }
+            while analyzed < fresh.count { try? await Task.sleep(for: .milliseconds(20)) }
+            loading = nil
+            await stack()
         }
     }
     /// 写真アプリから受け取ったものは、消えないように手元へ写しておく
@@ -242,12 +258,12 @@ struct WizardView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Chips(options: ProjectTemplates.categories.map { ($0, $0) }, selected: category) { category = $0 }
                     ScrollViewReader { proxy in
-                        ScrollView { TemplateGrid(templates: ProjectTemplates.all.filter { $0.category == category }, width: 168, selected: template.id, pick: choose).padding(3) }
+                        SteadyScroll { TemplateGrid(templates: ProjectTemplates.all.filter { $0.category == category }, width: 168, selected: template.id, pick: choose).padding(3) }
                             .onAppear { proxy.scrollTo(template.id, anchor: .center) }
                     }
                 }.padding(16).frame(width: 412)
                 Rectangle().fill(Ink.canvas).frame(width: 1)
-                ScrollView { settings.padding(18) }.frame(width: 440)
+                SteadyScroll { settings.padding(18) }.frame(width: 440)
             }
             Rectangle().fill(Ink.canvas).frame(height: 1)
             footer
@@ -255,7 +271,7 @@ struct WizardView: View {
         .frame(width: 853, height: 640).background(Ink.panel).foregroundStyle(Ink.text)
         .dropDestination(for: URL.self) { u, _ in draft.load(u); return true }
         .onChange(of: picked) { if !picked.isEmpty { draft.load(picked); picked = [] } }
-        .onAppear { if replacing, draft.items.isEmpty { draft.items = editor.project.media.filter { $0.kind != .audio && !$0.isMissing } } }
+        .onAppear { if replacing, draft.items.isEmpty { draft.items = editor.project.media.filter { $0.kind != .audio && !$0.isMissing }; if !editor.project.hasStacks { Task { await draft.stack() } } } }
         .onDisappear { player.stop() }
     }
 
@@ -285,6 +301,7 @@ struct WizardView: View {
             }
             VStack(alignment: .leading, spacing: 7) {
                 Toggle("写りのよいものを優先して選ぶ", isOn: $options.picksBest)
+                Toggle("似た写真は、よく撮れた 1 枚だけを使う", isOn: $draft.skipsSimilar)
                 Toggle("撮影日を入れる", isOn: $options.showsDates)
                 Toggle("効果音を入れる", isOn: $options.usesSoundEffects)
                 Toggle("動画の元の音も残す", isOn: Binding(get: { options.originalVolume > 0 }, set: { options.originalVolume = $0 ? 0.6 : 0 }))
@@ -310,7 +327,9 @@ struct WizardView: View {
             } else {
                 let photos = items.filter { $0.kind == .photo }.count, movies = items.count - photos
                 Text([photos > 0 ? "写真 \(photos) 枚" : nil, movies > 0 ? "動画 \(movies) 本" : nil].compactMap { $0 }.joined(separator: "、")).font(.system(size: 12))
-                ScrollView(.horizontal) { LazyHStack(spacing: 4) { ForEach(items) { m in MediaThumb(item: m).frame(width: 54, height: 40).clipShape(RoundedRectangle(cornerRadius: 3)) } }.frame(height: 40) }.scrollIndicators(.never)
+                let same = draft.chosen.filter(\.isStacked).count
+                if same > 0 { Text("似た写真 \(same) 枚は使わず、素材の棚にしまっておきます").font(.system(size: 11)).foregroundStyle(Ink.dim) }
+                ScrollView(.horizontal) { LazyHStack(spacing: 4) { ForEach(draft.chosen.filter { !$0.isStacked }) { m in MediaThumb(item: m).frame(width: 54, height: 40).clipShape(RoundedRectangle(cornerRadius: 3)) } }.frame(height: 40) }.scrollIndicators(.never)
             }
             if !draft.failed.isEmpty { Text("読み込めなかったファイル: \(draft.failed.prefix(4).joined(separator: "、"))\(draft.failed.count > 4 ? " ほか" : "")").font(.system(size: 11)).foregroundStyle(Ink.warn) }
         }
@@ -357,7 +376,7 @@ struct WizardView: View {
             if replacing { Text("いまのタイムラインを置き換えます。取り消しで元に戻せます。").font(.system(size: 11)).foregroundStyle(Ink.dim) }
             Spacer()
             Button("やめる") { dismiss() }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction)
-            Button(items.isEmpty ? "空き枠で作る" : "この内容で作る") { player.stop(); editor.build(template, options, items, replacing: replacing) }.buttonStyle(MarkButton()).keyboardShortcut(.defaultAction).disabled(draft.loading?.hasPrefix("素材を") ?? false)
+            Button(items.isEmpty ? "空き枠で作る" : "この内容で作る") { player.stop(); editor.build(template, options, draft.chosen, replacing: replacing) }.buttonStyle(MarkButton()).keyboardShortcut(.defaultAction).disabled(draft.loading?.hasPrefix("素材を") ?? false)
         }.padding(.horizontal, 16).frame(height: 52)
     }
 }
