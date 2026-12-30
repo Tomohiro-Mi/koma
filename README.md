@@ -31,6 +31,7 @@ macOS 用の動画編集アプリです。カメラの切り替え、字幕で�
 | 整音・音楽 | スペクトル修復、Audio Units、音量カーブ、16 バスの WAV 納品、MIDI 記録、曲の長さ調整 | 42〜44 |
 | 共同制作・納品 | 章の編集権と履歴、XML・EDL・OTIO・音声 AAF、画像連番、共有キュー、品質検査、C2PA | 45〜49 |
 | 映画を仕上げる | 23.976 と DCI の画面、カメラ RAW、ACES の色管理、脚本とテイク、アフレコ、立体音響、変更リスト、外部モニター、DCP・IMF | 50〜58 |
+| AI エージェントに任せる | `koma-cli agent` で作品を読み、編集し、絵を確かめる | 60 |
 | 手元で操作する | iPad を、ジョグ、色のホイール、フェーダー、ボタンを備えたコントローラにする | 59 |
 
 ![輪郭と発光を元映像に重ねる例](docs/guide/graph.png)
@@ -251,6 +252,31 @@ koma-cli film year.koma portra400                   # メイン全体にフィ�
 koma-cli render year.koma --out year.mp4 --short 1080
 ```
 
+## AI エージェントから使う
+
+Claude Code や Codex などから、作品を読み、編集し、絵を見て確かめるための `koma-cli agent` があります。結果はすべて JSON で返ります。使い方はコマンド自身が説明するので、エージェントには次の 1 行を渡せば始められます。
+
+```sh
+~/Applications/Koma.app/Contents/Helpers/koma-cli agent guide
+```
+
+```sh
+koma-cli agent inspect year.koma                     # 構成、クリップの id、素材、直したい所
+koma-cli agent catalog titles --search 字幕          # 使える部品を調べる
+koma-cli agent apply year.koma --ops ops.json --dry-run   # 反映せずに試す
+koma-cli agent sheet year.koma --out check.png       # 時刻つきのコマを 1 枚に並べて確かめる
+koma-cli agent apply --live --ops ops.json --label "字幕を直す"   # いま開いている作品を編集する
+```
+
+- 編集は `[{"op":"add",…},{"op":"title",…}]` のようにまとめて渡します。1 つでも失敗すれば、何も変わりません。操作の一覧は `koma-cli agent schema` で見られます。
+- `.koma` ファイルを直接編集するときは、変える前の状態を「前の状態に戻す」に残します。
+- `--live` は、起動中の Koma で開いている作品を操作します。Command + K →「AI エージェント」で受け付けを入れてください。最初は切れています。1 回分の編集を ⌘Z で戻せます。つながるのは、同じ Mac で同じ利用者が動かすプログラムだけです。
+- 書き出しは `koma-cli render` や `koma-cli deliver` を使います。
+
+手順は[ガイドの第 60 章](docs/USER_GUIDE.md)にもあります。
+
+![AI エージェントの受け付け](docs/guide/agent.png)
+
 ## 作り
 
 | 場所 | 役割 |
@@ -269,6 +295,7 @@ swift build --scratch-path "${KOMA_BUILD_DIR:-$HOME/Library/Caches/koma-build}" 
 KOMA_SMOKE_TOOLS=all python3 scripts/test-capture.py   # 模擬収録と全ツールの開閉
 python3 scripts/test-edit-pro.py  # JKL、マッチフレーム、素材テープと取り消し
 python3 scripts/test-autosave.py  # デバッグ版で自動保存先の変更と復元
+python3 scripts/test-agent.py     # デバッグ版で、エージェントからの操作と断り方を検証
 python3 scripts/test-studio.py    # 一時素材で編集画面・書き出し・再読込を検証
 python3 scripts/test-long-export.py  # Release 版と ffmpeg、ffprobe で 5 分・300 カットを検証
 python3 scripts/test-feature-length.py --minutes 120 --yes  # 2 時間・約 1,400 カットの負荷試験。時間と空き容量に注意
@@ -277,6 +304,6 @@ python3 scripts/build-guide.py    # IPAexゴシックを自動検索。手動指
 scripts/build-app.sh release      # PDF を同梱したアプリとコマンド版を用意
 python3 scripts/build-matrix.py   # 6 製品の比較を検索できる out/Koma-Comparison.html を作成
 scripts/package-app.sh            # 作品と書き出し例を含む ZIP を out に作成
-python3 scripts/check-package.py "/path/to/Koma 3.2.0"  # 展開先の署名、ガイド、練習作品と全フレームを確認
+python3 scripts/check-package.py "/path/to/Koma 3.3.0"  # 展開先の署名、ガイド、練習作品と全フレームを確認
 scripts/sheets.sh 出力先 "transitions titles"   # 見本の一覧画像
 ```

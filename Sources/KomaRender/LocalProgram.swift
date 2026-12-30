@@ -8,6 +8,8 @@ enum LocalProgram {
         var dirs = [String]()
         if let variable,let dir = ProcessInfo.processInfo.environment[variable],dir.hasPrefix("/") { dirs.append(dir) }
         dirs += [Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers").path]
+        // Koma.app の中の koma-cli は、同じフォルダーの部品を使う
+        if Bundle.main.bundleURL.lastPathComponent == "Helpers" { dirs += [Bundle.main.bundleURL.path] }
         // 配布物の Tools/koma-cli は、隣の Koma.app の部品を使う
         dirs += [Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("Koma.app/Contents/Helpers").path]
         dirs += locations + ["/opt/homebrew/bin","/usr/local/bin","/usr/bin"]

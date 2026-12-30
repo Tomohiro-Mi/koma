@@ -29,7 +29,7 @@ final class Found: @unchecked Sendable {
 }
 
 /// 部品の見本を格子に並べた1枚を作る
-func sheet(_ cells: [(String, CIImage)], columns: Int, cell: CGSize, to path: String) {
+func contactSheet(_ cells: [(String, CIImage)], columns: Int, cell: CGSize) -> CGImage {
     let label = 20.0
     let rows = (cells.count + columns - 1) / columns
     let w = Int(Double(columns) * (cell.width + 6) + 6), h = Int(Double(rows) * (cell.height + label + 6) + 6)
@@ -41,11 +41,15 @@ func sheet(_ cells: [(String, CIImage)], columns: Int, cell: CGSize, to path: St
         let line = CTLineCreateWithAttributedString(NSAttributedString(string: c.0, attributes: [.init(kCTFontAttributeName as String): CTFontCreateWithName("HiraginoSans-W4" as CFString, 11, nil), .init(kCTForegroundColorAttributeName as String): CGColor(gray: 0.9, alpha: 1)]))
         ctx.textPosition = CGPoint(x: x + 2, y: y + 5); CTLineDraw(line, ctx)
     }
-    savePNG(ctx.makeImage()!, path)
+    return ctx.makeImage()!
+}
+func sheet(_ cells: [(String, CIImage)], columns: Int, cell: CGSize, to path: String) {
+    savePNG(contactSheet(cells, columns: columns, cell: cell), path)
     print(path)
 }
 
 switch arguments.first {
+case "agent": await AgentCLI(args: arguments).run()
 case let name? where ProductionCLI.commands.contains(name):
     do { try await ProductionCLI(args:arguments).run() } catch { fail(error.localizedDescription) }
 case "deliver","queue","quality":
@@ -303,6 +307,7 @@ case "frames":
     sheet(cells, columns: size.width > size.height ? 6 : 10, cell: size, to: option("out") ?? "frames.png")
 default:
     print("""
+    \(AgentCLI.summary.trimmingCharacters(in: .whitespaces))
     koma-cli templates                                   テンプレートの一覧
     koma-cli exchange 作品.koma --out 編集.fcpxml          .fcpxml、.otio、.edl
     koma-cli wave 作品.koma --out 音声.wav [--layout stereo|five|seven|stems] [--bits 16|24] [--trim 0]

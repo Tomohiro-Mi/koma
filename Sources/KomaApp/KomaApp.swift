@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             TestDriver.start(editor)
             #endif
             editor.remote.restore(editor)
+            editor.agent.restore(editor)
             keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in MainActor.assumeIsolated { self?.key(e) ?? false } ? nil : e }
         }
     }

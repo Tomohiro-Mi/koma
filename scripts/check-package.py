@@ -17,7 +17,7 @@ def check(folder):
     assert (folder / guide).read_bytes() == (resources / "Guide" / guide).read_bytes()
     reference = (folder / "Koma-Comparison.html").read_text()
     chapters = re.findall(r'href="Koma-User-Guide-ja\.pdf#page=(\d+)"', reference)
-    assert len(chapters) == 61 and all(3 <= int(page) <= 61 for page in chapters)
+    assert len(chapters) == 61 and all(3 <= int(page) <= 62 for page in chapters)
     assert len(re.findall(r'<article [^>]*data-status="一部"', reference)) == 17
     for name in ("audio-aaf.py", "pyaaf2.whl"):
         target = folder / "Tools/AAF" / name
@@ -62,5 +62,5 @@ def check(folder):
 
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not __debug__:
-        raise SystemExit('python3 scripts/check-package.py "/path/to/Koma 3.2.0"')
+        raise SystemExit('python3 scripts/check-package.py "/path/to/Koma 3.3.0"')
     check(Path(sys.argv[1]))

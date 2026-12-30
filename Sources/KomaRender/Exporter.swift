@@ -366,6 +366,19 @@ public final class Exporter: @unchecked Sendable {
         return try await g.image(at: project.fps.time(frame.clamped(to: 0...max(0, project.duration - 1)))).image
     }
 
+    /// 何コマかをまとめて画像にする。準備は 1 回で済ませる。
+    public static func stills(_ project: Project, frames: [Int], size: CGSize) async throws -> [CGImage] {
+        let project = project.renderTimeline
+        await CompositionBuilder.prepare(project)
+        await Refiner.run(project)
+        let built = CompositionBuilder.build(project), g = AVAssetImageGenerator(asset: built.composition)
+        g.videoComposition = built.videoComposition(RenderPlan(project), size: size)
+        g.requestedTimeToleranceBefore = .zero; g.requestedTimeToleranceAfter = .zero
+        var out: [CGImage] = []
+        for f in frames { out.append(try await g.image(at: project.fps.time(f)).image) }
+        return out
+    }
+
     /// 音だけを読み出す（48kHz ステレオの連続した標本）
     public static func mixdown(_ project: Project) async throws -> [Float] {
         let project = project.renderTimeline

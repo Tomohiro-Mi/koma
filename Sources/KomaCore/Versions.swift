@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// 保存のたびに残しておく、前の状態
@@ -81,15 +82,20 @@ public struct VersionStore: Sendable {
 
 extension Project {
     /// 写りの解析など、裏で書き足される情報の違いは数えない
-    func isSameWork(as o: Project) -> Bool {
-        func plain(_ p: Project) -> Project {
-            var p = p
-            // 保存すると日時は秒までになる
-            p.createdAt = .distantPast
-            p.formatVersion = Project.currentFormat
-            for i in p.media.indices { let m = p.media[i]; p.media[i].score = nil; p.media[i].isUtility = nil; p.media[i].highlight = nil; p.media[i].focusX = nil; p.media[i].focusY = nil; p.media[i].beatMap = m.kind == .audio ? nil : m.beatMap; p.media[i].createdAt = nil }
-            return p
-        }
-        return plain(self) == plain(o)
+    func isSameWork(as o: Project) -> Bool { withoutAnalysis == o.withoutAnalysis }
+
+    private var withoutAnalysis: Project {
+        var p = self
+        // 保存すると日時は秒までになる
+        p.createdAt = .distantPast
+        p.formatVersion = Project.currentFormat
+        for i in p.media.indices { let m = p.media[i]; p.media[i].score = nil; p.media[i].isUtility = nil; p.media[i].highlight = nil; p.media[i].focusX = nil; p.media[i].focusY = nil; p.media[i].beatMap = m.kind == .audio ? nil : m.beatMap; p.media[i].createdAt = nil }
+        return p
+    }
+
+    /// 編集内容を表す短い印。読んでから書くまでに、ほかの編集が入っていないかを確かめるのに使う。
+    public var workStamp: String {
+        guard let d = try? ProjectFile.encode(withoutAnalysis) else { return "" }
+        return SHA256.hash(data: d).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 }

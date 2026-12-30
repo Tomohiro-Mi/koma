@@ -14,7 +14,7 @@ PAGE = r"""<!doctype html>
 <html lang="ja">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Koma 3.2 の機能比較</title>
+<title>Koma 3.3 の機能比較</title>
 <style>
 :root{color-scheme:dark;--paper:#17191f;--raised:#242830;--ink:#eef1f7;--dim:#b3becd;--accent:#ffca5c;--active:#91dfd3}
 *{box-sizing:border-box}
@@ -56,7 +56,7 @@ form{display:none}article{break-inside:avoid}article b{color:black!important}}
 </style>
 <main>
 <header>
-<h1><strong>Koma 3.2</strong>機能比較</h1>
+<h1><strong>Koma 3.3</strong>機能比較</h1>
 <p>6 製品から選んだ作業を、Koma 2 からの変更と合わせて確認できます。「一部対応」には、手作業や別のソフトが必要な工程が残ります。同じ操作を扱う項目もあります。</p>
 <p>項目名から各社の公式資料へ、章番号から日本語ガイドの PDF へ移動します。2026 年 12 月 30 日調べ。</p>
 </header>
@@ -113,7 +113,7 @@ def build(output, guide):
         if not re.match(r"^\| \d+ \|", line):
             continue
         index, source, state, note, chapter, _ = (x.strip() for x in line.strip("|").split("|"))
-        if int(index) != len(rows)+1 or not 1 <= int(chapter) <= 59 or state not in ("一部", "拡張", "新規"):
+        if int(index) != len(rows)+1 or not 1 <= int(chapter) <= 60 or state not in ("一部", "拡張", "新規"):
             raise ValueError(line)
         match = re.fullmatch(r"\[([^]]+)\]\((https://\S+)\)", source)
         if not match:

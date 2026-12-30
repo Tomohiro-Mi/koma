@@ -35,6 +35,8 @@ public enum AudioArchive {
         }
         if let dir = Bundle.main.resourceURL { locations.append(dir.appendingPathComponent("AAF")) }
         locations.append(Bundle.main.bundleURL.appendingPathComponent("Koma.app/Contents/Resources/AAF"))
+        // Koma.app/Contents/Helpers の koma-cli から見た場所
+        locations.append(Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("Resources/AAF"))
         return locations.compactMap { dir -> URL? in
             let file = dir.appendingPathComponent("audio-aaf.py")
             guard FileManager.default.fileExists(atPath:file.path),

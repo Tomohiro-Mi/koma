@@ -57,6 +57,7 @@ import UniformTypeIdentifiers
     let narrator = Narrator()
     let monitor = OutputMonitor()
     let remote = RemoteDesk()
+    let agent = AgentDesk()
     let capture = CaptureDesk()
     /// 下見している素材
     var source: SourcePreview?
@@ -315,17 +316,7 @@ import UniformTypeIdentifiers
     var playhead: Int { playback.frame }
     func frames(_ s: Double) -> Int { max(1, project.frames(s)) }
 
-    /// 素材をクリップにする。写真は 3 秒、長い動画は見どころを中心に取る。
-    func clip(for m: MediaItem, at start: Int) -> Clip {
-        var c = Clip(content: .media(m.id), start: start, duration: frames(m.kind == .photo ? 3 : m.duration), name: m.name)
-        if m.kind != .photo, m.hasUseRange { let r = m.useRange; c.sourceStart = r.lowerBound; c.duration = max(1, Int(((r.upperBound - r.lowerBound) * Double(project.fps) + 0.001).rounded(.down))) }
-        c.focusX = m.focusX ?? 0.5; c.focusY = m.focusY ?? 0.5
-        if m.kind == .photo { c.motion = [.zoomIn, .zoomOut, .panLeft, .panRight][abs(m.id.hashValue) % 4]; c.motionAmount = 0.35 }
-        let canvas = project.settings.aspect, a = m.aspect
-        if m.kind != .audio, a / canvas < 0.62 || a / canvas > 1.75 { c.fit = .blurFill }
-        if m.kind == .audio { c.audio.role = BuiltInAudio.isBuiltIn(m.path) && m.path.contains("sfx") ? .effect : (m.duration > 20 ? .music : .effect) }
-        return c
-    }
+    func clip(for m: MediaItem, at start: Int) -> Clip { project.newClip(for: m, at: start) }
 
     func addToTimeline(_ items: [MediaItem], at frame: Int? = nil, track: Int? = nil, above: Bool = false) {
         guard !items.isEmpty else { return }
@@ -445,16 +436,7 @@ import UniformTypeIdentifiers
 
     func addMusic(_ id: String) {
         guard let style = Music.style(id) else { return }
-        let seconds = max(12, project.seconds(max(project.mainTrack?.clips.last?.end ?? 0, project.fps * 12)))
-        let m = BuiltInAudio.music(style, duration: seconds)
-        edit("BGM の追加") { p in
-            // プリセット BGM だけを入れ替え、ユーザーが打ち込んだパターンは残す。
-            let old = Set(p.audioTracks.flatMap(\.clips).filter { c in c.audio.role == .music && (p.mediaItem(for: c).map { $0.path.hasPrefix("builtin:music/") } ?? false) }.map(\.id))
-            p.delete(old)
-            p.media.append(m)
-            var c = Clip(content: .media(m.id), start: 0, duration: p.frames(m.duration), name: m.name); c.audio.role = .music; c.audio.volume = 0.8
-            p.place(c, onTrack: p.freeTrack(.audio, for: c.range))
-        }
+        edit("BGM の追加") { $0.addBuiltInMusic(style) }
         toast = "BGM「\(style.name)」を映像の長さに合わせて作りました"
     }
 

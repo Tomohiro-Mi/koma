@@ -184,6 +184,10 @@ import ObjectiveC
             if a.contains("start") { editor.remote.start(editor, renew: a.contains("renew")) }
             if a.contains("stop") { editor.remote.stop() }
             out.append(editor.remote.report + " " + (editor.remote.pairing?.url.absoluteString ?? "-"))
+        case "agent":
+            if a.contains("start") { editor.agent.start(editor) }
+            if a.contains("stop") { editor.agent.stop() }
+            out.append("agent \(editor.agent.isOn) \(editor.agent.problem)")
         case "play": editor.playback.play()
         case "pause": editor.playback.pause()
         case "idle":

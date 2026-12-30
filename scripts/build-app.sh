@@ -16,6 +16,10 @@ scripts/build.sh -c "$KIND" --scratch-path "$BASE" --product koma-cli
 BIN="$(swift build -c "$KIND" --scratch-path "$BASE" --show-bin-path)"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/KomaApp" "$APP/Contents/MacOS/Koma"
+# AI エージェントとスクリプトが使うコマンド。アプリと同じ版を同梱する
+mkdir -p "$APP/Contents/Helpers"
+cp "$BIN/koma-cli" "$APP/Contents/Helpers/koma-cli"
+codesign --force --sign - "$APP/Contents/Helpers/koma-cli"
 if [ ! -f "$OUT/Koma-$VERSION.icns" ]; then
   rm -rf "$OUT/Koma.iconset"; "$BIN/koma-cli" icon "$OUT/Koma.iconset"; iconutil -c icns "$OUT/Koma.iconset" -o "$OUT/Koma-$VERSION.icns"
 fi
