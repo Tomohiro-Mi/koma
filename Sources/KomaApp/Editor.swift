@@ -3,6 +3,7 @@ import KomaCore
 import KomaRender
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 編集中のプロジェクトと、その操作
 @MainActor @Observable final class Editor {
@@ -11,6 +12,13 @@ import SwiftUI
     private(set) var revision = 0
     private(set) var url: URL?
     var isOpen = false
+    var keymap = TimelineKeymap.load()
+    var loggingID: UUID?
+    var reelIDs:[UUID]?
+    var team: TeamSpace?
+    var teamTicket: TeamSpace.Checkout?
+    var teamLocal: UUID?
+    func leaveTeam() { teamTicket = nil; teamLocal = nil; team = nil }
     var selection: Set<UUID> = [] { didSet { if !selection.isEmpty { pickedTransition = nil }; if isPickingColor, selection != oldValue { isPickingColor = false } } }
     /// 選んでいる切り替え（後ろ側のクリップの id）
     var pickedTransition: UUID?
@@ -20,24 +28,42 @@ import SwiftUI
     /// 右側に出している、クリップの設定の種類
     var panel = ClipPanel.place
     var tab: LibraryTab = .media
+    var showMixer = false
+    var mixMeasurement: (report: MixReport, revision: Int, range: Range<Int>?)?
+    var audioJob: Task<Void, Never>?
+    let previewJob = PreviewJob()
+    let renders = QueueDesk()
+    var recentStems: URL?
+    var markedTime = CutSelection()
+    var pendingCut: Range<Int>?
+    var searchFocus = 0
     var sheet: Sheet?
     var toast: String?
     /// 「特定の色だけ」で選んでいる色と、画面から選んでいる最中か
     var band = ColorBand.red
     var isPickingColor = false
     /// フィルターの棚で、フィルムのほうを見せるか
-    var showsFilms = false
+    var showsFilms = false { didSet { showsScopes = false } }
+    var showsScopes = false
+    var scopeReference: NSImage?
+    var scopeSplit = 0.5
+    func openScopes() {
+        tab = .filters; showsScopes = true
+        if let single, !single.isTitle { panel = .color }
+    }
     /// 時間のかかる処理の名前と進み具合
     var busy: (text: String, progress: Double?)?
     let playback = Playback()
     let narrator = Narrator()
+    let monitor = OutputMonitor()
+    let capture = CaptureDesk()
     /// 下見している素材
     var source: SourcePreview?
     private(set) var recents: [Recent] = []
     /// 直近に使ったテンプレート（同じ素材で作り直すとき用）
     @ObservationIgnored var lastBuild: (template: ProjectTemplate, options: TemplateOptions, items: [MediaItem])?
 
-    enum Sheet: Identifiable { case export, wizard(String?), missing, versions; var id: String { switch self { case .export: "export"; case .versions: "versions"; case .wizard: "wizard"; case .missing: "missing" } } }
+    enum Sheet: Identifiable { case tools(EditTool?), create([URL]), collect, variants(VariantTable), beat(UUID?), multicam(Multicam), proxies([MediaItem]), export, delivery, wizard(String?), missing, versions; var id: String { switch self { case .tools: "tools"; case .create: "create"; case .collect: "collect"; case .variants: "variants"; case .beat: "beat"; case .multicam: "multicam"; case .proxies: "proxies"; case .export: "export"; case .delivery: "delivery"; case .versions: "versions"; case .wizard: "wizard"; case .missing: "missing" } } }
     struct Recent: Identifiable, Equatable { let url: URL; let name: String; let date: Date; var id: String { url.path } }
 
     // MARK: 取り消し
@@ -55,6 +81,9 @@ import SwiftUI
         var next = project
         body(&next)
         guard next != project else { return }
+        if next.sequenceBank != nil || next.tracks.contains(where:{ $0.clips.contains(where:{ $0.sequenceID != nil }) }) {
+            do { try next.checkSequenceLinks() } catch { toast = error.localizedDescription; return }
+        }
         let now = Date()
         if !(merging && lastEdit?.name == name && now.timeIntervalSince(lastEdit!.at) < 0.9) {
             undoStack.append(Step(name: name, project: project, selection: selection))
@@ -66,10 +95,10 @@ import SwiftUI
     }
     func undo() { guard !narrator.isBusy, let s = undoStack.popLast() else { return }; redoStack.append(Step(name: s.name, project: project, selection: selection)); restore(s) }
     func redo() { guard !narrator.isBusy, let s = redoStack.popLast() else { return }; undoStack.append(Step(name: s.name, project: project, selection: selection)); restore(s) }
-    private func restore(_ s: Step) { lastEdit = nil; project = s.project; revision += 1; selection = s.selection; pickedTransition = nil; changed() }
+    private func restore(_ s: Step) { lastEdit = nil; let id = project.id; project = s.project; project.id = id; revision += 1; selection = s.selection; pickedTransition = nil; changed() }
 
     private func changed() {
-        let ids = Set(project.tracks.flatMap(\.clips).map(\.id))
+        let ids = Set(project.tracks.lazy.flatMap(\.clips).map(\.id))
         if !selection.isSubset(of: ids) { selection.formIntersection(ids) }
         if let t = pickedTransition, project.clip(t)?.transition == nil { pickedTransition = nil }
         playback.show(project)
@@ -87,12 +116,35 @@ import SwiftUI
         return u
     }()
     @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var savedRevision: ProjectRevision?
     private(set) var hasUnsaved = false
 
-    func open(_ p: Project, url: URL? = nil) {
-        saveNow(); keepVersion(force: true); narrator.close(self); closePreview()
-        project = p; self.url = url ?? Self.free(p.name)
-        undoStack = []; redoStack = []; lastEdit = nil; selection = []; pickedTransition = nil; isOpen = true; tab = .media
+    private(set) var saveFailed = false
+    var newFolder = Editor.folder
+
+    func chooseNewFolder() {
+        if let selected = askForFolder(startingAt: newFolder) { newFolder = selected }
+    }
+
+    func askForFolder(startingAt folder: URL) -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = folder
+        panel.prompt = "保存先に指定"
+        return panel.ask()
+    }
+
+    func open(_ p: Project, url: URL? = nil, destination: URL? = nil) {
+        guard !capture.busy else { toast = "収録を終えてから開いてください"; return }
+        guard saveNow() else { return }
+        keepVersion(force: true); narrator.close(self); closePreview()
+        leaveTeam()
+        project = p; self.url = url ?? Self.free(p.name, in: destination ?? newFolder)
+        savedRevision = url.flatMap { try? ProjectRevision.read($0) }
+        if url == nil { newFolder = Self.folder }
+        undoStack = []; redoStack = []; lastEdit = nil; selection = []; pickedTransition = nil; isOpen = true; tab = .media; showMixer = false; scopeReference = nil; showsScopes = false; mixMeasurement = nil; recentStems = nil; markedTime = CutSelection(); pendingCut = nil; playback.pause()
         revision += 1
         playback.seek(0); playback.show(p)
         if url == nil { hasUnsaved = true; saveNow() }
@@ -107,10 +159,10 @@ import SwiftUI
         }
     }
 
-    func closeProject() { narrator.close(self); closePreview(); saveNow(); keepVersion(force: true); playback.close(); isOpen = false; selection = []; isPickingColor = false; refreshRecents() }
+    func closeProject() { guard !capture.busy, saveNow() else { return }; leaveTeam(); narrator.close(self); closePreview(); keepVersion(force: true); playback.close(); isOpen = false; selection = []; isPickingColor = false; refreshRecents() }
 
     /// 同じ名前のファイルがあれば番号を付ける（既存のものは上書きしない）
-    static func free(_ name: String) -> URL {
+    static func free(_ name: String, in folder: URL) -> URL {
         let clean = name.components(separatedBy: CharacterSet(charactersIn: "/:\\\n")).joined(separator: " ").trimmingCharacters(in: .whitespaces)
         let base = clean.isEmpty ? "名称未設定" : clean
         var u = folder.appendingPathComponent(base + ".koma"), n = 2
@@ -122,11 +174,61 @@ import SwiftUI
         hasUnsaved = true; saveTask?.cancel()
         saveTask = Task { [weak self] in try? await Task.sleep(for: .seconds(1.5)); if !Task.isCancelled { self?.saveNow() } }
     }
-    func saveNow() {
+    @discardableResult
+    func saveNow() -> Bool {
         saveTask?.cancel()
-        guard isOpen, hasUnsaved, let url else { return }
-        do { try ProjectFile.save(project, to: url); hasUnsaved = false; Self.remember(url); keepVersion() } catch { toast = "保存できませんでした。\(error.localizedDescription)" }
+        guard isOpen, hasUnsaved, let url else { return true }
+        do {
+            savedRevision = try ProjectRevision.save(project,to:url,expecting:savedRevision)
+            hasUnsaved = false
+            saveFailed = false
+            Self.remember(url)
+            keepVersion()
+            return true
+        } catch {
+            saveFailed = true
+            toast = "保存できませんでした。自動保存先を変更できます。\(error.localizedDescription)"
+            return false
+        }
     }
+
+    func chooseSaveDestination() {
+        guard isOpen, let url else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "koma") ?? .data]
+        panel.nameFieldStringValue = url.lastPathComponent
+        panel.directoryURL = url.deletingLastPathComponent()
+        panel.canCreateDirectories = true
+        panel.message = "今後の編集は選んだファイルに自動保存します。元のファイルは残ります。"
+        guard let destination = panel.ask() else { return }
+        changeSaveDestination(to: destination)
+    }
+
+    func changeSaveDestination(to destination: URL) {
+        guard isOpen, let url else { return }
+        var next = project
+        // 元ファイルと復元履歴を分ける。書き込みに失敗したら保留中の自動保存も維持する。
+        if destination.standardizedFileURL != url.standardizedFileURL { next.id = UUID() }
+        do {
+            if destination.standardizedFileURL == url.standardizedFileURL {
+                savedRevision = try ProjectRevision.save(next,to:destination,expecting:savedRevision)
+            } else {
+                try ProjectFile.save(next,to:destination)
+                savedRevision = try ProjectRevision.read(destination)
+            }
+            saveTask?.cancel()
+            project = next
+            self.url = destination
+            hasUnsaved = false
+            saveFailed = false
+            Self.remember(destination)
+            keepVersion(force: true)
+            toast = "「\(destination.lastPathComponent)」に自動保存します"
+        } catch {
+            toast = "自動保存先を変更できませんでした。\(error.localizedDescription)"
+        }
+    }
+
     func saveCopy() {
         let panel = NSSavePanel(); panel.nameFieldStringValue = project.name + ".koma"; panel.directoryURL = Self.folder
         guard let u = panel.ask() else { return }
@@ -137,6 +239,7 @@ import SwiftUI
     func rename(_ name: String) { let n = name.trimmingCharacters(in: .whitespacesAndNewlines); if !n.isEmpty { edit("名前の変更") { $0.name = n } } }
 
     private static func remember(_ u: URL) {
+        guard ProcessInfo.processInfo.environment["KOMA_FOLDER"] == nil else { return }
         var list = UserDefaults.standard.stringArray(forKey: "recents") ?? []
         list.removeAll { $0 == u.path }; list.insert(u.path, at: 0)
         UserDefaults.standard.set(Array(list.prefix(40)), forKey: "recents")
@@ -144,7 +247,8 @@ import SwiftUI
     func refreshRecents() {
         let inFolder = ((try? FileManager.default.contentsOfDirectory(at: Self.folder, includingPropertiesForKeys: nil)) ?? []).filter { $0.pathExtension == "koma" }
         var seen: Set<String> = []
-        recents = (inFolder + (UserDefaults.standard.stringArray(forKey: "recents") ?? []).map { URL(fileURLWithPath: $0) }).compactMap { u in
+        let other = ProcessInfo.processInfo.environment["KOMA_FOLDER"] != nil ? [] : (UserDefaults.standard.stringArray(forKey: "recents") ?? [])
+        recents = (inFolder + other.map { URL(fileURLWithPath: $0) }).compactMap { u in
             guard seen.insert(u.standardizedFileURL.path).inserted, let d = (try? FileManager.default.attributesOfItem(atPath: u.path))?[.modificationDate] as? Date else { return nil }
             return Recent(url: u, name: u.deletingPathExtension().lastPathComponent, date: d)
         }.sorted { $0.date > $1.date }
@@ -172,6 +276,7 @@ import SwiftUI
             if !r.failed.isEmpty { toast = "読み込めなかったファイルが \(r.failed.count) 件あります（\(r.failed.prefix(3).joined(separator: "、"))）" } else if r.items.isEmpty { toast = "読み込める写真・動画・音楽がありませんでした" }
             then?(r.items.map { known[$0.path] ?? $0 })
             analyzeNew(fresh)
+            makeAutomaticProxies(fresh)
         }
     }
 
@@ -187,11 +292,11 @@ import SwiftUI
     }
     private func learned(_ m: MediaItem) {
         analyzing = max(0, analyzing - 1)
-        guard let i = project.media.firstIndex(where: { $0.id == m.id }) else { return }
+        guard let i = project.media.firstIndex(where: { $0.id == m.id && $0.path == m.path }) else { return }
         project.media[i].score = m.score; project.media[i].isUtility = m.isUtility; project.media[i].highlight = m.highlight
         project.media[i].focusX = m.focusX; project.media[i].focusY = m.focusY
         if project.media[i].beatMap == nil { project.media[i].beatMap = m.beatMap }
-        hasUnsaved = true; revision += 1
+        scheduleSave(); revision += 1
         // まとめてある所へ写真を足したときは、新しい分も組に入れる
         if analyzing == 0, project.hasStacks, project.media.contains(where: { $0.kind == .photo && !stacked.contains($0.id) }) { groupSimilar(quietly: true) }
         if analyzing == 0 { stacked = Set(project.media.map(\.id)) }
@@ -200,21 +305,8 @@ import SwiftUI
     @ObservationIgnored private var stacked: Set<UUID> = []
 
     func removeMedia(_ ids: Set<UUID>) {
-        edit("素材の削除") { p in
-            let used = Set(p.tracks.flatMap(\.clips).filter { $0.mediaID.map(ids.contains) ?? false }.map(\.id))
-            p.delete(used); p.media.removeAll { ids.contains($0.id) }
-        }
-    }
-
-    /// 移動した素材を、選んだフォルダーの中から同じ名前で探してつなぎ直す
-    func relink(in folder: URL) {
-        let files = Dictionary(MediaImporter.expand([folder]).map { ($0.lastPathComponent, $0) }, uniquingKeysWith: { a, _ in a })
-        var fixed = 0
-        edit("素材のつなぎ直し") { p in
-            for i in p.media.indices where p.media[i].isMissing { if let u = files[p.media[i].url.lastPathComponent] { p.media[i].path = u.path; fixed += 1 } }
-        }
-        if case .missing = sheet, !project.media.contains(where: \.isMissing) { sheet = nil }
-        toast = fixed > 0 ? "\(fixed) 件をつなぎ直しました" : "同じ名前のファイルは見つかりませんでした"
+        do { try apply("素材の削除") { try $0.removeSources(ids) } }
+        catch { toast = error.localizedDescription }
     }
 
     // MARK: 追加
@@ -256,6 +348,13 @@ import SwiftUI
     func add(_ part: Part, at frame: Int? = nil, track: Int? = nil) {
         let at = frame ?? playhead
         switch part {
+        case .graphic(let kind):
+            let c = GraphicSpec(kind).clip(start: at, duration: frames(4), fps: project.fps)
+            put(c, "図形の追加", track)
+            if frame == nil { playback.seek(c.start + min(c.duration - 1, frames(1.2))) }
+        case .model(let kind):
+            guard kind != .obj else { return }
+            addModel(Model3D(kind), at: at, track: track)
         case .title(let id):
             guard let t = TitlePresets.preset(id) else { return }
             put(Clip(content: .title(t.spec), start: at, duration: frames(t.seconds), name: t.label), "題字の追加", track)
@@ -276,9 +375,21 @@ import SwiftUI
         case .media(let ids): addToTimeline(ids.compactMap { project.media($0) }, at: frame, track: track)
         }
     }
+    func addModel(_ model: Model3D, at: Int, track: Int? = nil) {
+        if let reason = Studio3D.shared.failure { toast = reason; return }
+        addScene(Scene3D(model),at:at,track:track)
+    }
+    func addScene(_ scene:Scene3D, at:Int, track:Int? = nil, seconds:Double = 5, orbit:Bool = true) {
+        if let reason = Studio3D.shared.failure { toast = reason; return }
+        var c = scene.clip(start:at,duration:frames(seconds))
+        if !orbit { c.keyframes[AnimProperty.orbit.rawValue] = nil }
+        put(c, "3D シーンの追加", track)
+    }
+
     private func put(_ c: Clip, _ name: String, _ track: Int?, start: Int? = nil) {
         var c = c; if let start { c.start = start }
-        edit(name) { $0.place(c, onTrack: track) }
+        let destination = track.flatMap { project.tracks.indices.contains($0) && project.tracks[$0].kind == .video && !project.tracks[$0].isLocked ? $0 : nil }
+        edit(name) { $0.place(c, onTrack: destination) }
         selection = [c.id]
         // 調整レイヤーは色をかけるために置くので、色の欄から見せる
         if case .adjustment = c.content { panel = .color } else { panel = .place }
@@ -336,8 +447,8 @@ import SwiftUI
         let seconds = max(12, project.seconds(max(project.mainTrack?.clips.last?.end ?? 0, project.fps * 12)))
         let m = BuiltInAudio.music(style, duration: seconds)
         edit("BGM の追加") { p in
-            // 内蔵 BGM はすでに敷いてあるものと入れ替える
-            let old = Set(p.audioTracks.flatMap(\.clips).filter { c in c.audio.role == .music && (p.mediaItem(for: c).map { BuiltInAudio.isBuiltIn($0.path) } ?? false) }.map(\.id))
+            // プリセット BGM だけを入れ替え、ユーザーが打ち込んだパターンは残す。
+            let old = Set(p.audioTracks.flatMap(\.clips).filter { c in c.audio.role == .music && (p.mediaItem(for: c).map { $0.path.hasPrefix("builtin:music/") } ?? false) }.map(\.id))
             p.delete(old)
             p.media.append(m)
             var c = Clip(content: .media(m.id), start: 0, duration: p.frames(m.duration), name: m.name); c.audio.role = .music; c.audio.volume = 0.8
@@ -444,10 +555,11 @@ import SwiftUI
     func duplicate() { var made: Set<UUID> = []; edit("複製") { made = $0.duplicate(selection) }; if !made.isEmpty { selection = made } }
 
     @ObservationIgnored private var clipboard: [ClipboardItem] = []
-    @ObservationIgnored private var styleBoard: Clip?
+    @ObservationIgnored private(set) var styleBoard:Clip?
+    @ObservationIgnored private(set) var styleFPS:FrameRate?
     var canPaste: Bool { !clipboard.isEmpty }
     var canPasteStyle: Bool { styleBoard != nil }
-    func copy() { clipboard = project.expandingGroups(selection).compactMap { id in project.locate(id).map { ClipboardItem(clip: project.tracks[$0.track].clips[$0.clip], track: $0.track) } }; if let c = single { styleBoard = c } }
+    func copy() { clipboard = project.expandingGroups(selection).compactMap { id in project.locate(id).map { ClipboardItem(clip: project.tracks[$0.track].clips[$0.clip], track: $0.track) } }; if let c = single { styleBoard = c;styleFPS = project.fps } }
     func cut() { copy(); deleteSelection() }
     func paste() { var made: Set<UUID> = []; edit("貼り付け") { made = $0.paste(clipboard, at: playhead) }; if !made.isEmpty { selection = made } }
     /// 見た目だけを移す
@@ -461,6 +573,7 @@ import SwiftUI
             if let from = s.title, var to = c.title {
                 // 文字はそのままに、書体と色だけをそろえる
                 let texts = to.texts, src = from.elements.filter { $0.kind == .text }
+                guard !src.isEmpty else { return }
                 var i = 0
                 for k in to.elements.indices where to.elements[k].kind == .text { let f = src[min(i, src.count - 1)]; to.elements[k].font = f.font; to.elements[k].color = f.color; to.elements[k].color2 = f.color2; to.elements[k].strokes = f.strokes; to.elements[k].plate = f.plate; i += 1 }
                 to.texts = texts; c.title = to
@@ -622,13 +735,15 @@ import SwiftUI
 
 /// 左の棚からタイムラインへ渡す部品
 enum Part: Equatable {
-    case media([UUID]), title(String), transition(String), filter(String), film(String), effect(String), overlay(String), background(BackgroundSpec), adjustment, sound(String), music(String)
+    case media([UUID]), graphic(GraphicSpec.Kind), model(Model3D.Kind), title(String), transition(String), filter(String), film(String), effect(String), overlay(String), background(BackgroundSpec), adjustment, sound(String), music(String)
 
     static let prefix = "koma-part:"
     /// ドラッグ中に受け渡す文字列
     var token: String {
         let body = switch self {
         case .media(let ids): "media|" + ids.map(\.uuidString).joined(separator: ",")
+        case .graphic(let g): "graphic|" + g.rawValue
+        case .model(let g): "model|" + g.rawValue
         case .title(let s): "title|" + s
         case .transition(let s): "transition|" + s
         case .filter(let s): "filter|" + s
@@ -648,6 +763,8 @@ enum Part: Equatable {
         guard p.count == 2 else { return nil }
         switch p[0] {
         case "media": self = .media(p[1].split(separator: ",").compactMap { UUID(uuidString: String($0)) })
+        case "graphic": guard let kind = GraphicSpec.Kind(rawValue: p[1]) else { return nil }; self = .graphic(kind)
+        case "model": guard let kind = Model3D.Kind(rawValue: p[1]), kind != .obj else { return nil }; self = .model(kind)
         case "title": self = .title(p[1])
         case "transition": self = .transition(p[1])
         case "filter": self = .filter(p[1])
@@ -664,13 +781,15 @@ enum Part: Equatable {
 }
 
 enum LibraryTab: String, CaseIterable, Identifiable {
-    case media, templates, titles, transitions, filters, effects, overlays, audio
+    case media, index, titles, studio, audio, transitions, filters, effects, overlays, templates
     var id: String { rawValue }
     var label: String {
         switch self {
         case .media: "素材"
+        case .index: "台本・一覧"
         case .templates: "テンプレ"
         case .titles: "題字"
+        case .studio: "図形・3D"
         case .transitions: "切り替え"
         case .filters: "フィルター"
         case .effects: "エフェクト"
@@ -681,8 +800,10 @@ enum LibraryTab: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .media: "photo.on.rectangle"
+        case .index: "text.magnifyingglass"
         case .templates: "wand.and.stars"
         case .titles: "textformat"
+        case .studio: "cube.transparent"
         case .transitions: "rectangle.righthalf.inset.filled.arrow.right"
         case .filters: "camera.filters"
         case .effects: "sparkles"

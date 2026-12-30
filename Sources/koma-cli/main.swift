@@ -46,6 +46,74 @@ func sheet(_ cells: [(String, CIImage)], columns: Int, cell: CGSize, to path: St
 }
 
 switch arguments.first {
+case let name? where ProductionCLI.commands.contains(name):
+    do { try await ProductionCLI(args:arguments).run() } catch { fail(error.localizedDescription) }
+case "deliver","queue","quality":
+    do { try await DeliverCLI(args:arguments).run() }
+    catch { fail(error.localizedDescription) }
+case "imageseq", "imageclip":
+    guard arguments.count > 1,let dest=option("out"),let signal=VideoSignal(rawValue:option("signal") ?? "standard") else {
+        fail("imageseq 作品.koma --out 新規フォルダ --kind png|png16|tiff|exr|jpg または imageclip 先頭.png --out 動画.mov --fps 24")
+    }
+    let source=URL(fileURLWithPath:arguments[1]),destination=URL(fileURLWithPath:dest)
+    do {
+        if arguments[0]=="imageseq" {
+            guard let kind=ImageSeries.Kind(rawValue:option("kind") ?? "png16"),
+                  let digits=Int(option("digits") ?? "6"),let first=Int(option("first") ?? "1"),
+                  let side=Int(option("short") ?? "0"),(0...16384).contains(side) else { fail("番号や形式を確認してください。") }
+            var config=ImageSeries()
+            config.alpha = !arguments.contains("--opaque");config.audio=arguments.contains("--wav")
+            config.digits=digits;config.first=first;config.prefix=option("prefix") ?? "Frame_"
+            config.kind=kind;config.settings.signal=signal;config.settings.shortSide=side
+            let p=try ProjectFile.load(source)
+            guard let lower=Int(option("in") ?? "0"),let upper=Int(option("out-frame") ?? "\(p.duration)"),lower>=0,upper>lower,upper<=p.duration else { fail("作品内の有効な範囲を --in と --out-frame（末尾の次のコマ）で指定してください。") }
+            config.settings.range=lower..<upper
+            try await config.write(p,to:destination)
+            print("\(upper-lower) 枚",kind.title,dest)
+        } else {
+            guard let fps=FrameRate(option("fps") ?? "24"),let missing=["error":ImageSeries.Missing.error,"skip":.skip,"hold":.hold,"clear":.clear][option("missing") ?? "error"] else { fail("--fps 1…240 --missing error|skip|hold|clear") }
+            let files=try await ImageSeries.inspect(source)
+            try await ImageSeries.convert(files,fps:fps,missing:missing,signal:signal,to:destination)
+            print("\(files.frames.count) 枚 欠番 \(files.missing) 枚",dest)
+        }
+    } catch { fail(error.localizedDescription) }
+case "wave":
+    guard arguments.count > 1,let dest = option("out"),let layout = WaveLayout(rawValue:option("layout") ?? "stereo"),
+          let bits = Int(option("bits") ?? "24"),let trim = Double(option("trim") ?? "0") else { fail("wave 作品.koma --out 音声.wav --layout stereo|five|seven|stems --bits 16|24 --trim 0") }
+    do {
+        let p = try ProjectFile.load(URL(fileURLWithPath:arguments[1]))
+        let report = try await AudioDelivery.wave(p,to:URL(fileURLWithPath:dest),layout:layout,bits:bits,trim:trim)
+        print(report.names.joined(separator:" / "),"上限超過 \(report.clipped) サンプル",dest)
+    } catch { fail(error.localizedDescription) }
+case "exchange", "conform":
+    guard arguments.count > 1, let target = option("out") else { fail("exchange または conform 入力ファイル --out 保存先") }
+    let source = URL(fileURLWithPath:arguments[1]), url = URL(fileURLWithPath:target)
+    do {
+        if arguments[0] == "exchange",url.pathExtension.lowercased() == "aaf" {
+            guard let mode = AudioArchive.Mode(rawValue:option("mode") ?? "clips"),
+                  let handles = Double(option("handles") ?? "2"),(0...10).contains(handles) else { fail("--mode source|clips|stems、--handles 0〜10 秒を指定してください。") }
+            let warnings = try await AudioArchive.write(try ProjectFile.load(source),to:url,mode:mode,handles:handles)
+            print((warnings+[url.path]).joined(separator:"\n"))
+        } else if arguments[0] == "conform",source.pathExtension.lowercased() == "aaf" {
+            guard url.pathExtension.lowercased() == "koma",!FileManager.default.fileExists(atPath:url.path) else { fail("新しい .koma ファイル名を指定してください。") }
+            let dir = url.deletingPathExtension().appendingPathExtension("Audio")
+            let result = try await AudioArchive.read(source,mediaFolder:dir,fps:FrameRate(option("fps") ?? "30") ?? 0)
+            try ExchangeFiles.write(ProjectFile.encode(result.project),to:url,extension:"koma")
+            print((result.notes+["\(result.project.media.count) 音声　\(url.path)"]).joined(separator:"\n"))
+        } else if arguments[0] == "exchange" {
+            guard let format = EditDocument.Format(rawValue:url.pathExtension.lowercased()) else { fail("保存先は .fcpxml、.otio、.edl、.aaf です。") }
+            let doc = EditDocument(try ProjectFile.load(source),format:format)
+            try ExchangeFiles.write(doc.encoded(format),to:url,extension:format.rawValue)
+            print(doc.notices.joined(separator:"\n"))
+            print("\(doc.events.count) カット　\(url.path)")
+        } else {
+            let doc = try ExchangeFiles.load(source,fps:FrameRate(option("fps") ?? "30") ?? 0)
+            print(doc.notices.joined(separator:"\n"))
+            let p = try await ExchangeFiles.conform(doc,relink:option("media").map { URL(fileURLWithPath:$0,isDirectory:true) })
+            try ExchangeFiles.write(ProjectFile.encode(p),to:url,extension:"koma")
+            print("\(doc.events.count) カット　\(p.fps) fps　未接続 \(p.media.filter(\.isMissing).count) 件　\(url.path)")
+        }
+    } catch { fail(error.localizedDescription) }
 case "sheet":
     // koma-cli sheet <種類> --out ファイル
     let kind = arguments.count > 1 ? arguments[1] : ""
@@ -101,15 +169,98 @@ case "auto":
     let out = option("out") ?? "\(t.id).koma"
     do { try ProjectFile.save(p, to: URL(fileURLWithPath: out)) } catch { fail("\(error)") }
     print(out, "\(p.seconds(p.duration)) 秒", "\(p.tracks.flatMap(\.clips).count) クリップ", "素材 \(items.count)")
+case "studio":
+    let p = StudioDemo.make()
+    let out = option("out") ?? "Orbit.koma"
+    do { try ProjectFile.save(p, to: URL(fileURLWithPath: out)) } catch { fail("\(error)") }
+    print(out)
+    if let folder = option("posters") {
+        let plan = RenderPlan(p), s = CGSize(width: 960, height: 540)
+        for f in [41, 142, 216] {
+            if let image = FrameRenderer.shared.cgImage(PreviewRenderer.project(plan, frame: Double(f), size: s), size: s) {
+                savePNG(image, URL(fileURLWithPath: folder).appendingPathComponent("orbit-\(f).png").path)
+            }
+        }
+    }
+case "variants":
+    guard arguments.count > 1 else { fail("variants <file.koma> [--table 版.csv --out 保存先フォルダー] [--mp4] [--short 1080]") }
+    do {
+        let p = try ProjectFile.load(URL(fileURLWithPath: arguments[1]))
+        let layout = VariantTable(p)
+        guard !layout.fields.isEmpty else { fail("題字・図形・立体のいずれかを先に追加してください。") }
+        guard let data = option("table") else {
+            for f in layout.fields {
+                print(f.id, Timecode.string(frame: f.start, fps: p.fps), f.name, f.original.prefix(80), separator: "\t")
+            }
+            print("見出し例　\(layout.header.joined(separator: ","))")
+            break
+        }
+        guard let folder = option("out") else { fail("--out で既存の保存先フォルダーを指定してください。") }
+        guard let size = Int(option("short") ?? "1080") else { fail("短辺の数値を確認してください。") }
+        let table = try layout.importing(file: URL(fileURLWithPath: data))
+        let batch = VariantBatch(table, movieSize: arguments.contains("--mp4") ? size : nil)
+        let output = try await batch.write(into: URL(fileURLWithPath: folder, isDirectory: true))
+        print(output.path)
+    } catch { fail(error.localizedDescription) }
+case "collect":
+    guard arguments.count > 1, let folder = option("out") else { fail("collect <file.koma> --out 保存先フォルダー [--all]") }
+    do {
+        let p = try ProjectFile.load(URL(fileURLWithPath: arguments[1]))
+        let plan = try await ProjectCollection.prepare(p, includeUnused: arguments.contains("--all"))
+        let copy = try await plan.write(into: URL(fileURLWithPath: folder, isDirectory: true))
+        print(copy.path)
+    } catch { fail(error.localizedDescription) }
 case "render":
     // koma-cli render <file.koma> --out 動画 [--short 1080] [--format h264]
-    guard arguments.count > 1, let p = try? ProjectFile.load(URL(fileURLWithPath: arguments[1])) else { fail("開けません") }
+    guard arguments.count > 1 else { fail("render <file.koma> --out 保存先.mp4") }
+    let source = URL(fileURLWithPath: arguments[1])
+    let p: Project
+    do { p = try ProjectFile.load(source) } catch { fail(error.localizedDescription) }
     var s = ExportSettings()
-    if let f = option("format").flatMap(ExportSettings.Format.init) { s.format = f }
-    if let n = option("short").flatMap(Int.init) { s.shortSide = n }
-    if let n = option("seconds").flatMap(Double.init) { s.range = 0..<p.frames(n) }
+    if arguments.contains("--format") {
+        guard let raw = option("format"), let f = ExportSettings.Format(rawValue: raw) else {
+            fail("形式は h264、hevc、prores、alpha、gif、audio から選んでください。")
+        }
+        s.format = f
+    }
+    if arguments.contains("--signal") {
+        guard let raw = option("signal"),let value = VideoSignal(rawValue:raw) else { fail("信号は standard、rec709、p3、hlg、pq から選んでください。") }
+        s.signal = value
+    }
+    if arguments.contains("--prores") {
+        guard let raw = option("prores"),let flavor = ProResFlavor(rawValue:raw),s.format == .prores else { fail("--format prores と 422、lt、proxy、hq、4444、xq の組み合わせを確認してください。") }
+        s.proRes = flavor
+    }
+    s.transparent = arguments.contains("--alpha")
+    if let label=option("watermark") { var stamp=ReviewStamp();stamp.text=label;s.stamp=stamp }
+    if let rate=option("kbps") { s.kilobits=Int(rate) ?? 0 }
+    if let gop=option("key-seconds") { s.keySeconds=Double(gop) ?? 0 }
+    s.evensLoudness = !arguments.contains("--no-normalize")
+    if arguments.contains("--lufs") || arguments.contains("--peak") {
+        guard s.evensLoudness, let l = Double(option("lufs") ?? (arguments.contains("--lufs") ? "" : "-14")),
+              let tp = Double(option("peak") ?? (arguments.contains("--peak") ? "" : "-1")),
+              (-36 ... -8).contains(l),(-12...0).contains(tp) else { fail("目標は −36〜−8 LUFS、上限は −12〜0 dBTP です。") }
+        s.loudnessTarget = .init(lufs:l,ceiling:tp)
+    }
+    if let issue = s.validity { fail(issue) }
+    if arguments.contains("--short") {
+        guard let value = option("short"), let n = Int(value), n == 0 || (2...4320).contains(n) else {
+            fail("短辺には 2〜4320 px、または元サイズの 0 を指定してください。")
+        }
+        s.shortSide = n
+    }
+    if arguments.contains("--seconds") {
+        guard let value = option("seconds"), let n = Double(value), n.isFinite, n > 0 else {
+            fail("秒数には 0 より大きい数値を指定してください。")
+        }
+        s.range = 0..<min(p.duration, max(1,p.frames(min(n,p.seconds(p.duration)))))
+    }
     let begin = Date(), out = option("out") ?? "out." + s.format.fileExtension
-    do { try await Exporter().run(p, s, to: URL(fileURLWithPath: out)) { _ in } } catch { fail("\(error.localizedDescription)") }
+    let destination = URL(fileURLWithPath: out)
+    guard destination.standardizedFileURL.resolvingSymlinksInPath() != source.standardizedFileURL.resolvingSymlinksInPath() else {
+        fail("編集ファイルと別の保存先を選んでください。")
+    }
+    do { try await Exporter().run(p, s, to: destination) { _ in } } catch { fail(error.localizedDescription) }
     let spent = Date().timeIntervalSince(begin), length = p.seconds(s.range?.count ?? p.duration)
     print(out, String(format: "長さ %.1f 秒 / 所要 %.1f 秒（実時間の %.1f 倍速）", length, spent, length / spent))
 case "match":
@@ -146,16 +297,31 @@ case "frames":
     var cells: [(String, CIImage)] = []
     for i in 0..<n {
         let f = Int((Double(i) + 0.5) / Double(n) * Double(p.duration))
-        guard let cg = try? await g.image(at: CMTime(value: CMTimeValue(f), timescale: CMTimeScale(p.fps))).image else { continue }
+        guard let cg = try? await g.image(at: p.fps.time(f)).image else { continue }
         cells.append((Timecode.string(frame: f, fps: p.fps), CIImage(cgImage: cg).transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))))
     }
     sheet(cells, columns: size.width > size.height ? 6 : 10, cell: size, to: option("out") ?? "frames.png")
 default:
     print("""
     koma-cli templates                                   テンプレートの一覧
+    koma-cli exchange 作品.koma --out 編集.fcpxml          .fcpxml、.otio、.edl
+    koma-cli wave 作品.koma --out 音声.wav [--layout stereo|five|seven|stems] [--bits 16|24] [--trim 0]
+    koma-cli exchange 作品.koma --out 音響.aaf [--mode source|clips|stems] [--handles 2]
+    koma-cli conform 音響.aaf --out 音声編集.koma
+    koma-cli conform 編集.otio --out 別の作品.koma [--fps 30] [--media 素材フォルダー]
     koma-cli auto <テンプレート> [素材フォルダー] --out 保存先.koma
     koma-cli film <file.koma> <フィルム>                  メイン全体にフィルムをかける
-    koma-cli render <file.koma> --out 動画.mp4 [--short 1080] [--format h264|hevc|prores|gif|audio]
+    koma-cli studio --out Orbit.koma [--posters 画像フォルダー]   モーションの練習用プロジェクト
+    koma-cli variants <file.koma> [--table 一覧.csv --out フォルダー] [--mp4] [--short 1080]
+    koma-cli collect <file.koma> --out フォルダー [--all]    素材ごとコピー（--all で未使用も）
+    koma-cli render <file.koma> --out 動画.mp4 [--short 1080] [--format h264|hevc|prores|alpha|gif|audio]
+                      [--signal standard|rec709|p3|hlg|pq] [--prores 422|lt|proxy|hq|4444|xq] [--alpha]
+                      [--watermark 確認用] [--kbps 16000] [--key-seconds 2]
+    \(DeliverCLI.guide)
+    \(ProductionCLI.guide)
+    koma-cli imageseq <file.koma> --out 新規フォルダ [--kind png|png16|exr|tiff|jpg] [--in 0 --out-frame 8] [--wav]
+    koma-cli imageclip 先頭.png --out 動画.mov --fps 24 [--missing hold|clear|skip|error]
+                      [--lufs -14 --peak -1 | --no-normalize]
     koma-cli frames <file.koma> --out 一覧.png            コマの一覧
     koma-cli samples <フォルダー>                          お試し用の素材を作る
     koma-cli sheet <種類> --out 一覧.png                   部品の見本

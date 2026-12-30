@@ -81,7 +81,7 @@ enum AnimationMath {
         return s
     }
 
-    static func layer(_ clip: Clip, local: Double, fps: Int) -> AnimState {
+    static func layer(_ clip: Clip, local: Double, fps: FrameRate) -> AnimState {
         var s = AnimState()
         let t = local / Double(fps), length = Double(clip.duration) / Double(fps)
         if let a = clip.animIn { s = s.combined(enter(a.type, t / max(0.01, min(a.duration, length)))) }

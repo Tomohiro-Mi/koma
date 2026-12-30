@@ -1,5 +1,8 @@
 #if DEBUG
 import AppKit
+import AVFoundation
+import CoreImage
+import KomaRender
 import KomaCore
 import ObjectiveC
 
@@ -7,6 +10,7 @@ import ObjectiveC
 /// 製品版には入らない。
 @MainActor final class TestDriver {
     static var shared: TestDriver?
+    var cameraStatus: (() -> String)?
     /// 次に開くファイルのパネルが返す場所
     static var answers: [URL] = []
     private let folder: URL, editor: Editor
@@ -30,9 +34,12 @@ import ObjectiveC
     /// 次の操作を、開いている小窓（ポップオーバー）に送るか
     private var aimsPopover = false
     private var window: NSWindow? {
+        if let guide = GuideWindow.shared.panel, guide.isVisible { return guide.attachedSheet ?? guide }
         if aimsPopover, let p = NSApp.windows.first(where: { $0.isVisible && String(describing: type(of: $0)).contains("Popover") }) { return p }
         let w = NSApp.windows.filter { $0.isVisible && $0.frame.width > 500 }.max { $0.frame.width < $1.frame.width }
-        return w?.attachedSheet ?? w
+        var top = w
+        while let nested = top?.attachedSheet { top = nested }
+        return top
     }
     private func mods(_ a: [String]) -> NSEvent.ModifierFlags {
         var m: NSEvent.ModifierFlags = []
@@ -74,8 +81,15 @@ import ObjectiveC
         case "srtin": SubtitleFiles.load(editor)
         case "srtout": SubtitleFiles.save(editor)
         case "menu": // メニューバーの項目を名前で実行する
-            func find(_ m: NSMenu) -> (NSMenu, Int)? { m.update(); for (i, x) in m.items.enumerated() { if x.title == a.dropFirst().joined(separator: " ") { return (m, i) }; if let s = x.submenu, let f = find(s) { return f } }; return nil }
+            func find(_ m: NSMenu) -> (NSMenu, Int)? { m.delegate?.menuNeedsUpdate?(m); m.update(); for (i, x) in m.items.enumerated() { if x.title.split(whereSeparator: \.isWhitespace).map(String.init) == Array(a.dropFirst()) { return (m, i) }; if let s = x.submenu, let f = find(s) { return f } }; return nil }
             if let (m, i) = NSApp.mainMenu.flatMap(find) { if m.items[i].isEnabled { m.performActionForItem(at: i) } else { out.append("無効: \(m.items[i].title)") } } else { out.append("メニューなし \(line)") }
+        case "menustate":
+            if let root = NSApp.mainMenu {
+                for sub in root.items.compactMap(\.submenu) {
+                    sub.delegate?.menuNeedsUpdate?(sub); sub.update()
+                    out.append(sub.title + " " + sub.items.filter { !$0.isSeparatorItem }.map { ($0.isEnabled ? "+" : "-") + $0.title }.joined(separator: " "))
+                }
+            }
         case "dropon": // dropon x y 部品または/ファイル — 実際のドラッグと同じ受け口に渡す
             guard let w = window, let root = w.contentView else { return }
             let q = CGPoint(x: n[0], y: w.frame.height - n[1]), what = a.dropFirst(3).joined(separator: " ")
@@ -88,11 +102,109 @@ import ObjectiveC
             out.append("受け取り \(v.performDragOperation(d))")
         case "pop": aimsPopover = a.contains("on")
         case "wait": await rest(Int(n[0]))
+        case "savecopy": editor.saveCopy()
+        case "empty": editor.newEmpty()
+        case "ktool":
+            if a.count > 1, let key = EditTool(rawValue:a[1]) { editor.tools(key) }
+            else { out.append(EditTool.allCases.map(\.rawValue).joined(separator:" ")) }
+        case "close-tool":
+            if case .tools = editor.sheet,!editor.capture.busy { editor.sheet = nil }
+        case "fake-recording":
+            guard ProcessInfo.processInfo.environment["KOMA_TEST_CAPTURE"] != nil else { out.append("fixture missing"); return }
+            let hub = editor.capture
+            if a.contains("start") {
+                var choice = CaptureChoice(); choice.mode = .both;choice.person = "収録試験";choice.delay = a.contains("delay") ? 3 : 0
+                hub.begin(choice,editor:editor)
+            }
+            if a.contains("slate") { hub.slate() }
+            if a.contains("stop") { hub.stop() }
+            if a.contains("merge") {
+                do {
+                    let positions = try await SessionTake.offsets(hub.takes,fps:editor.project.fps,sync:.wall)
+                    try editor.apply("収録の同期") { project in _ = try SessionTake.assemble(hub.takes,offsets:positions,layout:.inset,name:"テスト",into:&project) }
+                    out.append("sync \(positions)")
+                } catch { out.append("error \(error.localizedDescription)") }
+            }
+            out.append("capture \(hub.phase) takes \(hub.takes.count) marks \(hub.marks.count) \(hub.warning)")
+        case "rename": editor.rename(String(line.dropFirst(7)))
         case "open": editor.open(file: URL(fileURLWithPath: String(line.dropFirst(5))))
         case "import": editor.importMedia([URL(fileURLWithPath: String(line.dropFirst(7)))])
         case "drop": WizardDraft.shared.load([URL(fileURLWithPath: String(line.dropFirst(5)))]); editor.sheet = .wizard(nil)
         case "preview": if let m = editor.project.media.first(where: { $0.name.hasPrefix(a[1]) }) { editor.preview(m) } else { out.append("素材なし") }
         case "seek": editor.playback.seek(Int(n[0]))
+        case "shot", "proof":
+            guard let w = window, let v = w.contentView, a.count == 2 else { out.append("画面なし"); return }
+            v.layoutSubtreeIfNeeded()
+            func canvas(_ x: NSView) -> CanvasNSView? {
+                if let c = x as? CanvasNSView { return c }
+                for sub in x.subviews { if let c = canvas(sub) { return c } }
+                return nil
+            }
+            func multiview(_ x: NSView) -> (NSImageView?, String)? {
+                if let host = x as? PlayerSurface.Host, let layer = host.layer as? AVPlayerLayer,
+                   let item = layer.player?.currentItem,
+                   let tap = item.outputs.first(where: { $0 is AVPlayerItemVideoOutput }) as? AVPlayerItemVideoOutput {
+                    var time = CMTime.invalid
+                    guard let buffer = tap.copyPixelBuffer(forItemTime: item.currentTime(), itemTimeForDisplay: &time) else { return (nil, "no buffer") }
+                    let ci = CIImage(cvPixelBuffer: buffer)
+                    guard let cg = FrameRenderer.shared.cgImage(ci, size: ci.extent.size) else { return (nil, "no pixels") }
+                    let view = NSImageView(frame: layer.videoRect)
+                    view.imageScaling = .scaleAxesIndependently
+                    view.image = NSImage(cgImage: cg, size: layer.videoRect.size)
+                    host.addSubview(view)
+                    return (view, "angles \(time.seconds) size \(cg.width) \(cg.height)")
+                }
+                for sub in x.subviews { if let c = multiview(sub) { return c } }
+                return nil
+            }
+            let frame = canvas(v)?.testFrame() ?? multiview(v)
+            if let frame { out.append("video " + frame.1) }
+            defer { frame?.0?.removeFromSuperview() }
+            let bitmap = name == "proof" ? NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(v.bounds.width),
+                pixelsHigh: Int(v.bounds.height), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) : v.bitmapImageRepForCachingDisplay(in: v.bounds)
+            guard let rep = bitmap else { out.append("画像なし"); return }
+            v.cacheDisplay(in: v.bounds, to: rep)
+            let name = URL(fileURLWithPath: a[1]).lastPathComponent
+            do { try rep.representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent(name + ".png")) }
+            catch { out.append(error.localizedDescription) }
+        case "multicam": editor.openMulticam(editor.project.media.filter { $0.kind == .video })
+        case "cameras":
+            out.append((cameraStatus?() ?? "camera closed") + " key \(window?.isKeyWindow == true) focus \(window?.firstResponder is NSText)")
+        case "closeguide": GuideWindow.shared.panel?.close()
+        case "details":
+            if let w = window { out.append("size \(Int(w.frame.width)) \(Int(w.frame.height)) scale \(w.backingScaleFactor)") }
+            out.append("open \(editor.isOpen) sheet \(editor.sheet?.id ?? "-") tab \(editor.tab.label) mixer \(editor.showMixer) range \(editor.cutRange?.description ?? "-") busy \(editor.busy != nil) report \(editor.mixMeasurement != nil) proxies \(editor.playback.previews.count) using \(editor.playback.usingProxies) converting \(editor.previewJob.task != nil)")
+            out.append("scopes \(editor.showsScopes && editor.tab == .filters) reference \(editor.scopeReference != nil) guide \(GuideWindow.shared.panel?.isVisible == true) media \(editor.project.media.count)")
+        case "monitor":
+            if a.contains("start") { editor.monitor.signal = a.contains("pq") ? .pq : .standard;editor.monitor.start(editor,display:CGMainDisplayID(),full:false) }
+            if a.contains("stop") { editor.monitor.stop() }
+            out.append("monitor \(editor.monitor.isOn) \(editor.monitor.report(editor))")
+        case "play": editor.playback.play()
+        case "pause": editor.playback.pause()
+        case "idle":
+            for _ in 0..<900 {
+                if editor.busy == nil, editor.playback.isSettled { break }
+                await rest(50)
+            }
+            if editor.busy != nil || !editor.playback.isSettled { out.append("作業中") }
+        case "save": if !editor.saveNow() { out.append("保存エラー") }
+        case "home": editor.closeProject()
+        case "demo": editor.startDemo()
+        case "source-time":
+            if let s = editor.source {
+                out.append("source \(s.item.name) request \(s.time) current \(s.player.currentTime().seconds) ready \(s.player.currentItem != nil)")
+            } else { out.append("source -") }
+        case "transport":
+            out.append("rate \(editor.playback.shuttle) player \(editor.playback.player.rate) at \(editor.playhead) playing \(editor.playback.isPlaying)")
+        case "keymaps":
+            for k in TimelineKeymap.Preset.allCases {
+                do {
+                    let q = try TimelineKeymap.parse(k.map.encoded())
+                    out.append("map \(k.rawValue) \(q.assignments.count) equal \(q == k.map)")
+                } catch { out.append("keymap error \(k.rawValue) \(error)") }
+            }
+            out.append("active \(editor.keymap.assignments["a"] ?? "-")")
         case "state":
             let p = editor.project
             out.append("rev \(editor.revision) play \(editor.playback.isPlaying) at \(editor.playhead)/\(p.duration) sel \(editor.selection.count) trans \(editor.pickedTransition != nil) undo \(editor.undoName ?? "-") toast \(editor.toast ?? "-") key \(NSApp.keyWindow != nil) resp \(type(of: window?.firstResponder))")

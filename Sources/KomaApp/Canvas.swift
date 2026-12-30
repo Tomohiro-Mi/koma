@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CoreImage
 import KomaCore
 import KomaRender
 import SwiftUI
@@ -15,6 +16,8 @@ struct CanvasRep: NSViewRepresentable {
     func makeNSView(context: Context) -> CanvasNSView { CanvasNSView(editor: editor) }
     func updateNSView(_ v: CanvasNSView, context: Context) {
         v.aspect = editor.project.settings.aspect
+        v.overlay.reference = editor.showsScopes && editor.tab == .filters ? editor.scopeReference : nil
+        v.overlay.split = editor.scopeSplit
         v.overlay.isBusy = isPlaying; v.overlay.guides = guides; v.overlay.isPicking = isPicking
         v.needsLayout = true; v.overlay.needsDisplay = true
     }
@@ -33,6 +36,26 @@ final class CanvasNSView: NSView {
         layer?.addSublayer(screen); addSubview(overlay)
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    #if DEBUG
+    /// cacheDisplay は AVPlayerLayer を記録しない。実際のプレイヤー出力をキャプチャ時だけ同じ枠に描く。
+    func testFrame() -> (NSImageView?, String) {
+        guard let item = screen.player?.currentItem, let tap = item.outputs.first(where: { $0 is AVPlayerItemVideoOutput }) as? AVPlayerItemVideoOutput else {
+            return (nil, "no item")
+        }
+        var time = CMTime.invalid
+        guard let buffer = tap.copyPixelBuffer(forItemTime: item.currentTime(), itemTimeForDisplay: &time) else {
+            return (nil, "ready \(screen.isReadyForDisplay) no frame \(item.status.rawValue) \(item.error?.localizedDescription ?? "")")
+        }
+        let ci = CIImage(cvPixelBuffer: buffer)
+        guard let cg = FrameRenderer.shared.cgImage(ci, size: ci.extent.size) else { return (nil, "no pixels") }
+        let view = NSImageView(frame: screen.frame)
+        view.imageScaling = .scaleAxesIndependently
+        view.image = NSImage(cgImage: cg, size: screen.frame.size)
+        addSubview(view, positioned: .below, relativeTo: overlay)
+        return (view, "ready \(screen.isReadyForDisplay) frame \(time.seconds) size \(cg.width) \(cg.height)")
+    }
+    #endif
     override func layout() {
         super.layout()
         let pad = 14.0, area = bounds.insetBy(dx: pad, dy: pad)
@@ -50,6 +73,8 @@ final class CanvasOverlay: NSView {
     /// 上が原点の座標での画面の位置
     var stage = CGRect.zero
     var isBusy = false
+    var reference: NSImage?
+    var split = 0.5
     var guides = false
     /// 画面から色を選んでいるところか
     var isPicking = false { didSet { if isPicking != oldValue { window?.invalidateCursorRects(for: self) } } }
@@ -81,12 +106,30 @@ final class CanvasOverlay: NSView {
 
     override func draw(_ dirty: NSRect) {
         guard stage.width > 0 else { return }
+        if let reference, !isPicking {
+            NSGraphicsContext.saveGraphicsState()
+            let left = CGRect(x: stage.minX, y: stage.minY, width: stage.width*split, height: stage.height)
+            NSBezierPath(rect: left).addClip()
+            reference.draw(in: stage, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
+            NSGraphicsContext.restoreGraphicsState()
+            NSColor.white.withAlphaComponent(0.85).setFill()
+            NSBezierPath(rect: CGRect(x: left.maxX-0.6, y: stage.minY, width: 1.2, height: stage.height)).fill()
+        }
         if guides {
             NSColor(white: 1, alpha: 0.35).setStroke()
             let p = NSBezierPath(); p.lineWidth = 0.5
             for k in [1.0 / 3, 2.0 / 3] { p.move(to: at(CGPoint(x: k, y: 0))); p.line(to: at(CGPoint(x: k, y: 1))); p.move(to: at(CGPoint(x: 0, y: k))); p.line(to: at(CGPoint(x: 1, y: k))) }
             p.stroke()
             let safe = NSBezierPath(rect: stage.insetBy(dx: stage.width * 0.05, dy: stage.height * 0.05)); safe.setLineDash([4, 4], count: 2, phase: 0); safe.lineWidth = 0.75; safe.stroke()
+            // 上映の画面比に切ったときの枠
+            let ratio = UserDefaults.standard.double(forKey: "frameGuide")
+            if ratio > 0.2 {
+                let own = stage.width / stage.height, w = ratio < own ? stage.height * ratio : stage.width, h = ratio < own ? stage.height : stage.width / ratio
+                let r = CGRect(x: stage.midX - w / 2, y: stage.midY - h / 2, width: w, height: h)
+                let shade = NSBezierPath(rect: stage); shade.append(NSBezierPath(rect: r)); shade.windingRule = .evenOdd
+                NSColor.black.withAlphaComponent(0.55).setFill(); shade.fill()
+                NSColor(hex: 0xFFB224).setStroke(); let edge = NSBezierPath(rect: r); edge.lineWidth = 1; edge.stroke()
+            }
         }
         guard !isBusy, !isPicking, let c = clip, let b = box(c) else { return }
         let mark = NSColor(hex: 0xFFB224), k = corners(b)

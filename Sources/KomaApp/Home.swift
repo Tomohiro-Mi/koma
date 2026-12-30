@@ -4,7 +4,7 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 起動画面。左に続きから、右に実物が動くテンプレート。
+/// 新規作成と最近のプロジェクト、素材からの自動編集。
 struct HomeView: View {
     @Environment(Editor.self) private var editor
     @State private var category = "すべて"
@@ -25,8 +25,7 @@ struct HomeView: View {
         } isTargeted: { isTargeted = $0 }
         .overlay { if isTargeted { RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.mark, style: StrokeStyle(lineWidth: 2, dash: [8, 6])).padding(8).allowsHitTesting(false) } }
     }
-    /// 落とした写真や動画を持ったまま、テンプレート選びへ進む
-    private func drop(_ urls: [URL]) { WizardDraft.shared.load(urls); editor.sheet = .wizard(nil) }
+    private func drop(_ urls: [URL]) { editor.sheet = .create(urls) }
 
     private var side: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -35,12 +34,16 @@ struct HomeView: View {
                 Text("Koma").font(.system(size: 22, weight: .bold)).foregroundStyle(Ink.text)
             }.padding(.horizontal, 16).padding(.top, 48).padding(.bottom, 18)
             VStack(spacing: 6) {
+                Button { editor.sheet = .create([]) } label: { row("plus", "新規プロジェクト") }.buttonStyle(MarkButton(wide: true))
                 Button { editor.newEmpty() } label: { row("plus.rectangle", "空のタイムラインから") }.buttonStyle(QuietButton(wide: true))
+                NewFolderButton()
                 Button { open() } label: { row("folder", "ファイルを開く") }.buttonStyle(QuietButton(wide: true))
+                Button { GuideWindow.shared.show() } label: { row("questionmark.circle", "ユーザーガイド") }.buttonStyle(QuietButton(wide: true))
+                PreviewProgress()
             }.padding(.horizontal, 12)
             Text("続きから").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.dim).padding(.horizontal, 16).padding(.top, 22).padding(.bottom, 6)
             if editor.recents.isEmpty {
-                Text("作った動画はここに並びます。右のテンプレートを選ぶと、写真を入れるだけで1本できます。").font(.system(size: 12)).foregroundStyle(Ink.faint).padding(.horizontal, 16).fixedSize(horizontal: false, vertical: true)
+                Text("保存したプロジェクトがここに並びます。").font(.system(size: 12)).foregroundStyle(Ink.faint).padding(.horizontal, 16).fixedSize(horizontal: false, vertical: true)
             }
             SteadyScroll {
                 LazyVStack(spacing: 2) { ForEach(editor.recents) { r in RecentRow(item: r) } }.padding(.horizontal, 8)
@@ -56,11 +59,13 @@ struct HomeView: View {
 
     private var gallery: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("どんな動画にしますか").font(.system(size: 20, weight: .bold)).foregroundStyle(Ink.text).padding(.horizontal, 24).padding(.top, 30)
-            Text("写真や動画をこの画面に落とすか、テンプレートを選んでください。あとから全部変えられます。").font(.system(size: 12)).foregroundStyle(Ink.dim).padding(.horizontal, 24).padding(.top, 4)
-            Chips(options: (["すべて"] + ProjectTemplates.categories).map { ($0, $0) }, selected: category) { category = $0 }.padding(.horizontal, 24).padding(.vertical, 14)
             SteadyScroll {
-                TemplateGrid(templates: shown, width: 216) { t in editor.sheet = .wizard(t.id) }.padding(.horizontal, 24).padding(.bottom, 24)
+                VStack(alignment: .leading, spacing: 0) {
+                    StartPanel()
+                    Text("素材から自動編集").font(.system(size: 17, weight: .semibold)).foregroundStyle(Ink.text)
+                    Chips(options: (["すべて"] + ProjectTemplates.categories).map { ($0, $0) }, selected: category) { category = $0 }.padding(.vertical, 12)
+                    TemplateGrid(templates: shown, width: 210) { t in editor.sheet = .wizard(t.id) }
+                }.padding(.horizontal, 26).padding(.top, 32).padding(.bottom, 24)
             }
         }
     }
@@ -218,6 +223,16 @@ extension Editor {
     nonisolated static var pickedFolder: URL { FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask)[0].appendingPathComponent("Koma/写真アプリから", isDirectory: true) }
 }
 
+private struct NewFolderButton: View {
+    @Environment(Editor.self) private var editor
+    var body: some View {
+        Button { editor.chooseNewFolder() } label: {
+            Label("保存先：" + editor.newFolder.lastPathComponent, systemImage: "folder")
+                .lineLimit(1).truncationMode(.middle).font(.system(size: 12))
+        }.buttonStyle(QuietButton()).help(editor.newFolder.path)
+    }
+}
+
 struct WizardView: View {
     @Environment(Editor.self) private var editor
     @Environment(\.dismiss) private var dismiss
@@ -297,7 +312,18 @@ struct WizardView: View {
                     }
                 }
                 line("BGM") { music }
-                line("年") { Stepper(value: $options.year, in: 1990...2100) { Text(verbatim: "\(options.year)年").font(.system(size: 12).monospacedDigit()) }.controlSize(.small) }
+                if template.usesYear {
+                    line("年") {
+                        Stepper(value: Binding(get: { options.year }, set: { y in
+                            let old = TemplateOptions(template: template, year: options.year)
+                            let fresh = TemplateOptions(template: template, year: y)
+                            if options.title == old.title { options.title = fresh.title }
+                            if options.subtitle == old.subtitle { options.subtitle = fresh.subtitle }
+                            if options.ending == old.ending { options.ending = fresh.ending }
+                            options.year = y
+                        }), in: 1990...2100) { Text(verbatim: "\(options.year)年").font(.system(size: 12).monospacedDigit()) }.controlSize(.small)
+                    }
+                }
             }
             VStack(alignment: .leading, spacing: 7) {
                 Toggle("写りのよいものを優先して選ぶ", isOn: $options.picksBest)
@@ -373,6 +399,7 @@ struct WizardView: View {
 
     private var footer: some View {
         HStack {
+            if !replacing { NewFolderButton().frame(maxWidth: 360, alignment: .leading) }
             if replacing { Text("いまのタイムラインを置き換えます。取り消しで元に戻せます。").font(.system(size: 11)).foregroundStyle(Ink.dim) }
             Spacer()
             Button("やめる") { dismiss() }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction)

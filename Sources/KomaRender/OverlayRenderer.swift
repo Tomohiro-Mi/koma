@@ -119,7 +119,7 @@ enum OverlayRenderer {
         }
     }
 
-    private static func clock(_ t: Double, fps: Int) -> String {
+    private static func clock(_ t: Double, fps: FrameRate) -> String {
         let s = Int(t)
         let base = String(format: "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60)
         return fps > 0 ? base + String(format: ":%02d", Int((t - Double(s)) * Double(fps) + 0.001)) : base
@@ -134,9 +134,9 @@ enum OverlayRenderer {
         return nil
     }
 
-    private static func label(_ c: CGContext, _ text: String, _ font: String, _ size: CGFloat, _ at: CGPoint, _ color: CGColor, _ align: TitleElement.Align) {
+    static func label(_ c: CGContext, _ text: String, _ font: String, _ size: CGFloat, _ at: CGPoint, _ color: CGColor, _ align: TitleElement.Align, limit: Double = 1e6) {
         let e = TitleElement.text(text, font: font, size: 0.1) { $0.align = align }
-        let l = TitleRenderer.shared.layout(text, e, size: size, limit: 1e6)
+        let l = TitleRenderer.shared.layout(text, e, size: size, limit: limit)
         c.setFillColor(color)
         for g in l.glyphs { if let p = g.path { var m = CGAffineTransform(translationX: at.x + g.origin.x, y: at.y + g.origin.y); if let q = p.copy(using: &m) { c.addPath(q) } } }
         c.fillPath()

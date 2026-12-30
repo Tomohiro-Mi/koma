@@ -18,7 +18,7 @@ public enum Transcriber {
     }
 
     /// 戻り値の時刻は素材の先頭からの秒数
-    public static func transcribe(_ item: MediaItem, locale: Locale = Locale(identifier: "ja-JP"), status: @escaping @Sendable (String) -> Void) async throws -> [SubtitleCue] {
+    public static func transcribe(_ item: MediaItem, locale: Locale = Locale(identifier: "ja-JP"), wordTimes: Bool = false, status: @escaping @Sendable (String) -> Void) async throws -> [SubtitleCue] {
         guard SpeechTranscriber.isAvailable, let l = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else { throw Failure.unsupported }
         let transcriber = SpeechTranscriber(locale: l, transcriptionOptions: [], reportingOptions: [], attributeOptions: [.audioTimeRange])
         if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
@@ -44,7 +44,18 @@ public enum Transcriber {
             return out
         }
         if let end = try await analyzer.analyzeSequence(from: try AVAudioFile(forReading: file)) { try await analyzer.finalizeAndFinish(through: end) } else { await analyzer.cancelAndFinishNow() }
-        return tighten(cues(try await words.value), to: await Analyzer.voicedRanges(item) ?? [])
+        let found = try await words.value
+        if wordTimes {
+            var list = [SubtitleCue]()
+            for (w,a,b) in found {
+                guard b > a, a >= 0, !w.isEmpty else { continue }
+                if let last = list.last, abs(a-last.start) < 1e-6,abs(b-last.end) < 1e-6 {
+                    list[list.count-1].text += w
+                } else { list.append(SubtitleCue(start:a,end:b,text:w)) }
+            }
+            return list
+        }
+        return tighten(cues(found), to: await Analyzer.voicedRanges(item) ?? [])
     }
 
     private static func write(_ s: [Float], _ url: URL) throws {

@@ -47,11 +47,14 @@ public enum MediaImporter {
     }
 
     public static func item(_ url: URL) async -> MediaItem? {
+        var result: MediaItem?
         switch kind(url) {
-        case .photo: return photo(url)
-        case .video, .audio: return await movie(url)
+        case .photo: result = photo(url)
+        case .video, .audio: result = await movie(url)
         case nil: return nil
         }
+        if result != nil { result?.fingerprint = try? FileIdentity.quick(url) }
+        return result
     }
 
     static func photo(_ url: URL) -> MediaItem? {
@@ -62,6 +65,11 @@ public enum MediaImporter {
         var m = MediaItem(kind: .photo, path: url.path, name: url.deletingPathExtension().lastPathComponent, width: w, height: h)
         let exif = p[kCGImagePropertyExifDictionary] as? [CFString: Any], tiff = p[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
         let text = (exif?[kCGImagePropertyExifDateTimeOriginal] ?? exif?[kCGImagePropertyExifDateTimeDigitized] ?? tiff?[kCGImagePropertyTIFFDateTime]) as? String
+        if let camera = tiff?[kCGImagePropertyTIFFModel] as? String {
+            var x = MediaLog(); x.camera = camera
+            x.lens = exif?[kCGImagePropertyExifLensModel] as? String ?? ""
+            m.log = x
+        }
         m.createdAt = text.flatMap { date($0, zone: exif?[kCGImagePropertyExifOffsetTimeOriginal] as? String) } ?? fileDate(url)
         return m
     }
@@ -89,6 +97,12 @@ public enum MediaImporter {
             m.orientation = orientation(t)
             m.width = Int(abs(m.orientation >= 5 ? size.height : size.width).rounded())
             m.height = Int(abs(m.orientation >= 5 ? size.width : size.height).rounded())
+            if let d = try? await v.load(.formatDescriptions).first, let par = pixelAspect(d) {
+                // naturalSize は伸ばしたあとの大きさなので、記録された画素数に戻しておく
+                let z = CMVideoFormatDescriptionGetDimensions(d)
+                m.width = Int(m.orientation >= 5 ? z.height : z.width); m.height = Int(m.orientation >= 5 ? z.width : z.height)
+                m.squeeze = par
+            }
             m.fps = Double(rate); m.duration = min(total, e.videoRange.duration.seconds)
         }
         let meta = ((try? await e.asset.load(.metadata)) ?? []) + ((try? await e.asset.load(.commonMetadata)) ?? [])
@@ -101,6 +115,15 @@ public enum MediaImporter {
         if m.createdAt == nil, let c = try? await e.asset.load(.creationDate), let d = try? await c.load(.dateValue) { m.createdAt = d }
         if m.createdAt == nil { m.createdAt = fileDate(url) }
         return m
+    }
+
+    /// 正方形でない画素の記録。DV などのわずかな違いも含む。
+    static func pixelAspect(_ d: CMFormatDescription) -> Double? {
+        guard let table = CMFormatDescriptionGetExtension(d, extensionKey: kCMFormatDescriptionExtension_PixelAspectRatio) as? [CFString: Any],
+              let h = (table[kCMFormatDescriptionKey_PixelAspectRatioHorizontalSpacing] as? NSNumber)?.doubleValue,
+              let v = (table[kCMFormatDescriptionKey_PixelAspectRatioVerticalSpacing] as? NSNumber)?.doubleValue, h > 0, v > 0 else { return nil }
+        let r = h / v
+        return abs(r - 1) > 0.002 && (0.25...4).contains(r) ? r : nil
     }
 
     /// 回転行列を EXIF の向きに直す
@@ -127,14 +150,14 @@ public final class Thumbnails: @unchecked Sendable {
     private let lock = NSLock()
     private var generators: [String: AVAssetImageGenerator] = [:]
 
-    private func key(_ m: MediaItem, _ time: Double, _ px: Int) -> NSString { "\(m.path)#\(m.kind == .photo ? 0 : Int(time * 4))#\(px)" as NSString }
+    private func key(_ m: MediaItem, _ time: Double, _ px: Int) -> NSString { "\(m.path)#\(m.kind == .photo ? 0 : Int(time * 4))#\(px)#\(m.squeeze ?? 1)" as NSString }
     public func cached(_ m: MediaItem, at time: Double = 0, pixels: Int = 320) -> CGImage? { cache.object(forKey: key(m, time, pixels))?.image }
 
     public func image(_ m: MediaItem, at time: Double = 0, pixels: Int = 320) async -> CGImage? {
         let k = key(m, time, pixels)
         if let hit = cache.object(forKey: k) { return hit.image }
         guard m.kind != .audio else { return nil }
-        let image: CGImage?
+        var image: CGImage?
         if m.kind == .photo {
             image = await Task.detached(priority: .utility) { ImageStore.load(m.path, maxPixel: pixels) }.value
         } else {
@@ -142,8 +165,19 @@ public final class Thumbnails: @unchecked Sendable {
             let g = generator(m.path, e.asset, pixels)
             image = try? await g.image(at: CMTime(seconds: min(max(0, time), max(0, m.duration - 0.05)), preferredTimescale: 600)).image
         }
+        if m.squeeze != nil, let raw = image { image = Self.unsqueezed(raw, m.aspect) ?? raw }
         if let image { cache.setObject(Box(image), forKey: k, cost: image.width * image.height * 4) }
         return image
+    }
+
+    private static func unsqueezed(_ i: CGImage, _ aspect: Double) -> CGImage? {
+        let w = aspect >= 1 ? i.width : Int(Double(i.height) * aspect), h = aspect >= 1 ? Int(Double(i.width) / aspect) : i.height
+        guard abs(Double(i.width) / Double(max(1, i.height)) / aspect - 1) > 0.01, w > 0, h > 0,
+              let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: ColorSpaces.srgb,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue) else { return nil }
+        c.interpolationQuality = .high
+        c.draw(i, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return c.makeImage()
     }
 
     private func generator(_ path: String, _ asset: AVAsset, _ px: Int) -> AVAssetImageGenerator {
@@ -165,16 +199,20 @@ public final class Thumbnails: @unchecked Sendable {
 /// 音の読み出し
 public enum AudioReader {
     /// モノラルにまとめた標本を順に渡す
-    static func read(_ asset: AVAsset, _ track: AVAssetTrack, rate: Double, _ body: (UnsafeBufferPointer<Float>) -> Void) throws {
+    static func read(_ asset: AVAsset, _ track: AVAssetTrack, rate: Double, channels:Int = 1, range:CMTimeRange? = nil, checking flag: MediaWork.Cancellation, _ body: (UnsafeBufferPointer<Float>) -> Void) throws {
         let reader = try AVAssetReader(asset: asset)
         let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
-            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1,
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: channels,
             AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false,
         ])
         out.alwaysCopiesSampleData = false
+        guard reader.canAdd(out) else { throw CocoaError(.fileReadCorruptFile) }
         reader.add(out)
+        if let range { reader.timeRange = range }
         guard reader.startReading() else { throw reader.error ?? CocoaError(.fileReadUnknown) }
+        defer { if reader.status == .reading { reader.cancelReading() } }
         while let s = out.copyNextSampleBuffer() {
+            try flag.check()
             guard let block = s.dataBuffer else { continue }
             try? block.withUnsafeMutableBytes { body(UnsafeBufferPointer($0.bindMemory(to: Float.self))) }
         }
@@ -183,12 +221,13 @@ public enum AudioReader {
 
     public static func samples(_ m: MediaItem, rate: Double) async -> [Float]? {
         guard let e = await AssetStore.shared.load(m.path), let a = e.audio else { return nil }
-        return await Task.detached(priority: .utility) {
+        guard rate > 0, rate.isFinite, m.duration >= 0, m.duration.isFinite else { return nil }
+        return try? await MediaWork.perform { flag in
             var out: [Float] = []
-            out.reserveCapacity(Int(m.duration * rate) + 1024)
-            do { try read(e.asset, a, rate: rate) { out.append(contentsOf: $0) } } catch { return nil }
+            out.reserveCapacity(Int(min(m.duration * rate, 1_000_000)) + 1024)
+            try read(e.asset, a, rate: rate, checking: flag) { out.append(contentsOf: $0) }
             return out
-        }.value
+        }
     }
 }
 
@@ -198,25 +237,46 @@ public final class Waveforms: @unchecked Sendable {
     public static let rate = 100.0
     private var table: [String: [Float]] = [:]
     private let lock = NSLock()
-    public func cached(_ path: String) -> [Float]? { lock.lock(); defer { lock.unlock() }; return table[path] }
+    private func key(_ path:String,_ patch:AudioPatch) -> String {
+        if patch.stream == 0 && patch.routing == .stereo { return path }
+        return "#\(patch.stream)#\(patch.routing.rawValue)#"+path
+    }
+    public func cached(_ path:String,patch:AudioPatch = .init()) -> [Float]? {
+        let k = key(path,patch);lock.lock();defer { lock.unlock() };return table[k]
+    }
     private func store(_ path: String, _ v: [Float]) { lock.lock(); table[path] = v; lock.unlock() }
 
-    @discardableResult public func load(_ m: MediaItem) async -> [Float]? {
-        if let hit = cached(m.path) { return hit }
-        guard m.hasAudio, let e = await AssetStore.shared.load(m.path), let a = e.audio else { return nil }
-        let file = CacheFolder.folder("waveforms-v1").appendingPathComponent(CacheFolder.key(CacheFolder.stamp(m.path)))
-        if let d = try? Data(contentsOf: file), d.count >= 4 {
-            let v = d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
-            store(m.path, v); return v
+    @discardableResult public func load(_ m:MediaItem,patch:AudioPatch = .init()) async -> [Float]? {
+        if let hit = cached(m.path,patch:patch) { return hit }
+        guard m.hasAudio, let e = await AssetStore.shared.load(m.path),e.streams.indices.contains(patch.stream) else { return nil }
+        let k = key(m.path,patch),a = e.streams[patch.stream]
+        let file = CacheFolder.folder("waveforms-v2").appendingPathComponent(CacheFolder.key(key(CacheFolder.stamp(m.path),patch)))
+        if let d = try? Data(contentsOf:file),d.count >= 4,d.count % 4 == 0 {
+            let v = d.withUnsafeBytes { Array($0.bindMemory(to:Float.self)) }
+            store(k,v);return v
         }
-        let v: [Float]? = await Task.detached(priority: .utility) {
+        let v: [Float]? = try? await MediaWork.perform { flag in
             var out: [Float] = [], peak: Float = 0, n = 0
-            do { try AudioReader.read(e.asset, a, rate: 8000) { for x in $0 { peak = max(peak, abs(x)); n += 1; if n == 80 { out.append(peak); peak = 0; n = 0 } } } } catch { return nil }
+            try AudioReader.read(e.asset,a,rate:8000,channels:2,checking:flag) { samples in
+                for i in stride(from:0,to:samples.count-1,by:2) {
+                    let l = samples[i],r = samples[i+1]
+                    let amount:Float
+                    switch patch.routing {
+                    case .mono:amount = abs(l+r)*0.5
+                    case .difference:amount = abs(l-r)*0.5
+                    case .left:amount = abs(l)
+                    case .right:amount = abs(r)
+                    default:amount = max(abs(l),abs(r))
+                    }
+                    peak = max(peak, amount); n += 1
+                    if n == 80 { out.append(peak); peak = 0; n = 0 }
+                }
+            }
             return out
-        }.value
+        }
         guard let v else { return nil }
-        try? v.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: file)
-        store(m.path, v)
+        try? v.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: file, options: .atomic)
+        store(k,v)
         return v
     }
 }

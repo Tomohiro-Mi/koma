@@ -126,7 +126,7 @@ public extension Project {
             case "monthTape": ["\(m)月のこと"]
             default: ["\(m)月", names[m - 1].uppercased()]
             }
-            let length = min(max(c.duration, fps), Int(2.8 * Double(fps)))
+            let length = min(max(c.duration, fps.base), Int(2.8 * Double(fps)))
             place(Clip(content: .title(TitlePresets.spec(preset, texts)), start: c.start, duration: length, name: "\(m)月"), onTrack: nil)
             markers.append(Marker(frame: c.start, kind: .chapter, name: "\(m)月"))
         }
@@ -146,11 +146,14 @@ public extension Project {
     }
 
     /// 字幕をまとめて置く
-    mutating func addSubtitles(_ cues: [SubtitleCue], preset: String, offset: Int = 0) {
-        let t = addTrack(.video, name: "字幕")
+    mutating func addSubtitles(_ cues: [SubtitleCue], preset: String, offset: Int = 0, language: String? = nil) {
+        let t = addTrack(.video, name: language.map { "字幕・" + $0 } ?? "字幕")
+        tracks[t].captionLanguage = language ?? "und"
         for cue in cues {
+            guard cue.start.isFinite, cue.end.isFinite, cue.start >= 0, cue.end > cue.start, cue.end <= 2_000_000 else { continue }
             let s = frames(cue.start) + offset
-            let clip = Clip(content: .title(TitlePresets.spec(preset, [cue.text])), start: max(0, s), duration: max(3, frames(cue.end - cue.start)), name: cue.text)
+            var clip = Clip(content: .title(TitlePresets.spec(preset, [cue.text])), start: max(0, s), duration: max(1,frames(cue.end)-frames(cue.start)), name: cue.text)
+            clip.speaker = cue.speaker
             tracks[t].clips.append(clip)
         }
         relocateOverlaps()
@@ -158,7 +161,7 @@ public extension Project {
 
     /// 字幕トラックを SRT 用に取り出す
     func subtitleCues(presetIDs: Set<String> = ["caption", "captionPlate", "karaoke", "shortsBold", "telopWhisper"]) -> [SubtitleCue] {
-        videoTracks.flatMap(\.clips).filter { $0.title.map { presetIDs.contains($0.presetID) } ?? false }.sorted { $0.start < $1.start }
+        videoTracks.filter { !$0.isHidden }.flatMap(\.clips).filter { $0.isEnabled && ($0.title.map { presetIDs.contains($0.presetID) } ?? false) }.sorted { $0.start < $1.start }
             .map { SubtitleCue(start: seconds($0.start), end: seconds($0.end), text: $0.title?.texts.joined(separator: "\n") ?? "") }
     }
 
@@ -166,10 +169,10 @@ public extension Project {
     mutating func setBeatMarkers(from clipID: UUID, every: Int = 1) {
         guard let c = clip(clipID), let map = mediaItem(for: c)?.beatMap else { return }
         markers.removeAll { $0.kind == .beat }
-        for (i, b) in map.beats.enumerated() where ((i - map.downbeatOffset) % every + every) % every == 0 {
-            let local = (b - c.sourceStart) / c.speed
-            let f = c.start + frames(local)
-            if local >= 0, f < c.end { markers.append(Marker(frame: f, kind: .beat, name: (i - map.downbeatOffset) % 4 == 0 ? "1" : "")) }
+        var frames = Set<Int>()
+        for (i, time) in SourceVisits(c,fps:fps).beats(map,every:every) {
+            let f = Int(time.rounded())
+            if f < c.end,frames.insert(f).inserted { markers.append(Marker(frame:f,kind:.beat,name:(i-map.downbeatOffset)%4 == 0 ? "1":"")) }
         }
         markers.sort { $0.frame < $1.frame }
     }

@@ -5,7 +5,7 @@ import KomaCore
 /// 絵の色の傾向を調べて、クリップ同士の色を合わせる
 public enum ColorSampler {
     /// クリップに使う絵を小さくして取り出した、補正前の画素。動画は使う範囲から3か所を見る。
-    public static func pixels(_ clip: Clip, _ item: MediaItem, fps: Int, side: Int = 32) async -> [ColorMath.RGB] {
+    public static func pixels(_ clip: Clip, _ item: MediaItem, fps: FrameRate, side: Int = 32) async -> [ColorMath.RGB] {
         guard item.kind != .audio else { return [] }
         let spots: [Double] = item.kind == .photo ? [0] : [0.15, 0.5, 0.85].map { clip.sourceTime(atLocal: Double(clip.duration) * $0, fps: fps) }
         var out: [ColorMath.RGB] = []
@@ -103,7 +103,7 @@ public enum ColorSampler {
         return { list.reduce($0) { v, x in v * (1 - x.1) + x.0.color(at: v) * x.1 } }
     }
 
-    private static func gather(_ list: [(Clip, MediaItem?)], fps: Int, progress: @escaping @Sendable (Double) -> Void) async -> [UUID: [ColorMath.RGB]] {
+    private static func gather(_ list: [(Clip, MediaItem?)], fps: FrameRate, progress: @escaping @Sendable (Double) -> Void) async -> [UUID: [ColorMath.RGB]] {
         await withTaskGroup(of: (UUID, [ColorMath.RGB]).self) { group in
             var next = 0, out: [UUID: [ColorMath.RGB]] = [:]
             func push() { while next < list.count { let (c, m) = list[next]; next += 1; if let m { group.addTask { (c.id, await pixels(c, m, fps: fps)) }; return } } }

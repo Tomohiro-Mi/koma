@@ -8,6 +8,7 @@ struct TimelineRep: NSViewRepresentable {
     let revision: Int
     let selection: Set<UUID>
     let picked: UUID?
+    let cut: Range<Int>?
     let frame: Int
     let isPlaying: Bool
     @Binding var zoom: Double
@@ -15,6 +16,7 @@ struct TimelineRep: NSViewRepresentable {
     func makeNSView(context: Context) -> TimelineNSView { let v = TimelineNSView(editor: editor); v.onZoom = { z in DispatchQueue.main.async { zoom = z } }; return v }
     func updateNSView(_ v: TimelineNSView, context: Context) {
         v.onZoom = { z in DispatchQueue.main.async { zoom = z } }
+        if v.cut != cut { v.cut = cut; v.needsDisplay = true }
         v.sync(revision: revision, selection: selection, picked: picked, frame: frame, isPlaying: isPlaying, zoom: zoom)
     }
 }
@@ -38,6 +40,7 @@ final class TimelineNSView: NSView {
     private var revision = -1
     private var selection: Set<UUID> = []
     private var picked: UUID?
+    var cut: Range<Int>?
     private var frameShown = 0
     private var requested: Set<String> = []
     private var windows: [Int: [UUID: (Int, Int)]] = [:]
@@ -132,9 +135,12 @@ final class TimelineNSView: NSView {
         if kind == .audio { return switch c.audio.role { case .music: NSColor(hex: 0x3F7A4E); case .effect: NSColor(hex: 0x5C7A3A); case .voice: NSColor(hex: 0x2F7A6E); case .original: NSColor(hex: 0x3E6B58) } }
         return switch c.content {
         case .media: NSColor(hex: 0x3B6570)
+        case .sequence: NSColor(hex: 0x3B7463)
         case .placeholder: NSColor(hex: 0x4A4C53)
         case .title: NSColor(hex: 0x6D559B)
         case .overlay: NSColor(hex: 0x9A4D69)
+        case .graphic: NSColor(hex: 0x395D97)
+        case .scene: NSColor(hex: 0x785099)
         case .background: NSColor(hex: 0x6B6046)
         case .adjustment: NSColor(hex: 0x8A5A2B)
         }
@@ -183,6 +189,12 @@ final class TimelineNSView: NSView {
             drawWave(c, item, b.insetBy(dx: 0, dy: 5), base.blended(withFraction: 0.62, of: .white) ?? .white, ctx, mirrored: true)
             drawVolume(c, b, ctx)
         }
+        if let anchor = c.connectionOffset {
+            let x = self.x(c.start+anchor)
+            NSColor(hex:0xFFE089).setFill()
+            CGRect(x:x-0.5,y:b.minY,width:1,height:b.height).fill()
+            CGRect(x:x-3,y:b.minY,width:6,height:5).fill()
+        }
         // 名前
         if b.width > 26 {
             let left = max(b.minX, headerWidth) + 6
@@ -190,7 +202,8 @@ final class TimelineNSView: NSView {
             if let s = c.title { name = s.texts.first { !$0.isEmpty }?.replacingOccurrences(of: "\n", with: " ") ?? c.name }
             if case .placeholder(let s) = c.content { name = "空き枠 " + s }
             var notes: [String] = []
-            if abs(c.speed - 1) > 0.005 { notes.append(String(format: "%g倍", (c.speed * 100).rounded() / 100)) }
+            if c.timeMap != nil { notes.append(c.changesDirection ? "時間カーブ ↶":"時間カーブ") }
+            else if abs(c.speed - 1) > 0.005 { notes.append(String(format: "%g倍", (c.speed * 100).rounded() / 100)) }
             if c.isFrozen { notes.append("静止") }
             if c.isReversed { notes.append("逆再生") }
             if c.isSmooth { notes.append("なめらか") }
@@ -260,17 +273,19 @@ final class TimelineNSView: NSView {
     }
 
     private func drawWave(_ c: Clip, _ m: MediaItem, _ b: CGRect, _ color: NSColor, _ ctx: CGContext, mirrored: Bool) {
-        guard let w = Waveforms.shared.cached(m.path) else {
-            let k = "wave#" + m.path
-            if !requested.contains(k) { requested.insert(k); Task { @MainActor [weak self] in await Waveforms.shared.load(m); self?.needsDisplay = true } }
+        let patch = c.audio.patch
+        guard let w = Waveforms.shared.cached(m.path,patch:patch) else {
+            let k = "wave#\(patch.stream)#\(patch.routing.rawValue)#" + m.path
+            if !requested.contains(k) { requested.insert(k); Task { @MainActor [weak self] in await Waveforms.shared.load(m,patch:patch); self?.needsDisplay = true } }
             return
         }
         let lo = max(b.minX, headerWidth), hi = min(b.maxX, bounds.width)
         guard hi > lo, !w.isEmpty else { return }
         let path = CGMutablePath(), step = 1.5, gain = min(1.6, c.audio.volume * (c.audio.level ?? 1))
         var px = lo
+        let slip = patch.seconds*Double(project.fps)
         while px < hi {
-            let l0 = (px - b.minX) / zoom, l1 = (px + step - b.minX) / zoom
+            let l0 = (px - b.minX) / zoom - slip, l1 = (px + step - b.minX) / zoom - slip
             let s = [c.sourceTime(atLocal: l0, fps: project.fps), c.sourceTime(atLocal: l1, fps: project.fps)].sorted()
             let i0 = Int(s[0] * Waveforms.rate), i1 = max(i0 + 1, Int(s[1] * Waveforms.rate))
             if i0 >= 0, i0 < w.count {
@@ -320,6 +335,14 @@ final class TimelineNSView: NSView {
     private func drawRuler(_ ctx: CGContext) {
         NSColor(hex: 0x26272A).setFill(); CGRect(x: 0, y: 0, width: bounds.width, height: rulerHeight).fill()
         ctx.saveGState(); ctx.clip(to: CGRect(x: headerWidth, y: 0, width: bounds.width - headerWidth, height: rulerHeight))
+        if let cut {
+            let a = x(cut.lowerBound), b = x(cut.upperBound)
+            ctx.setFillColor(NSColor(hex: 0x67D2D5, alpha: 0.19).cgColor)
+            ctx.fill(CGRect(x: a, y: 0, width: max(1, b - a), height: rulerHeight))
+            ctx.setFillColor(NSColor(hex: 0x67D2D5).cgColor)
+            ctx.fill(CGRect(x: a, y: 0, width: max(1, b - a), height: 2))
+            for v in [a, b] { ctx.fill(CGRect(x: v - 1, y: 0, width: 2, height: rulerHeight)) }
+        }
         let fps = Double(project.fps)
         let steps: [Double] = [1 / fps, 2 / fps, 5 / fps, 10 / fps, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600]
         let major = steps.first { $0 * fps * zoom >= 74 } ?? 600
@@ -359,6 +382,10 @@ final class TimelineNSView: NSView {
         for r in rows {
             let t = project.tracks[r.track], b = rect(r)
             (t.name as NSString).draw(with: CGRect(x: 10, y: b.midY - 7, width: 46, height: 15), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: r.track == project.mainIndex ? [.font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor(hex: 0xECECED)] : Self.headText)
+            if t.sync != .auto {
+                let label = t.sync == .fixed ? "固定":"同期"
+                (label as NSString).draw(at:CGPoint(x:10,y:b.midY+5),withAttributes:[.font:NSFont.systemFont(ofSize:9),.foregroundColor:NSColor(hex:0xF4BB5E)])
+            }
             let list = buttons(t)
             for (i, k) in list.enumerated() {
                 let on = switch k { case .eye: !t.isHidden; case .mute: !t.isMuted; case .lock: t.isLocked }
@@ -427,7 +454,7 @@ final class TimelineNSView: NSView {
     override func mouseDown(with e: NSEvent) {
         window?.makeFirstResponder(self)
         let p = convert(e.locationInWindow, from: nil), flags = e.modifierFlags
-        clickedForSingle = nil; dragOffset = offset.x
+        clickedForSingle = nil;linkedTrim = nil; dragOffset = offset.x
         switch hit(p) {
         case .ruler: drag = .scrub; scrub(p)
         case .scroller: drag = .scroll(p.x, offset.x)
@@ -442,6 +469,18 @@ final class TimelineNSView: NSView {
         case .edge(let id, let edge):
             if !selection.contains(id) { editor.selection = [id] }
             guard let c = project.clip(id) else { return }
+            if flags.contains(.option) {
+                let right = Set(editor.selection.compactMap { selected -> UUID? in
+                    guard let l = project.locate(selected) else { return nil }
+                    let lane = project.tracks[l.track].clips
+                    let index = l.clip+(edge == .leading ? 0:1)
+                    guard index > 0,index < lane.count,lane[index-1].end == lane[index].start else { return nil }
+                    return lane[index].id
+                })
+                linkedTrim = (right,.roll)
+            } else if flags.contains(.command) {
+                linkedTrim = (editor.selection,edge == .leading ? .rippleStart:.rippleEnd)
+            }
             drag = .trim(id: id, edge: edge, original: project, grab: p.x - x(edge == .leading ? c.start : c.end))
         case .fade(let id, let edge): drag = .fade(id: id, edge: edge)
         case .clip(let id):
@@ -490,6 +529,13 @@ final class TimelineNSView: NSView {
             guard let c = original.clip(id) else { return }
             var to = Int(((p.x - grab - headerWidth + offset.x) / zoom).rounded())
             to = snapped(to, excluding: [id])
+            if let linkedTrim {
+                let n = to-(edge == .leading ? c.start:c.end)
+                let picked = TrimBatch(linkedTrim.ids,method:linkedTrim.method,frames:n).clamped(to:original)
+                preview = picked.project
+                trimNote = (picked.amount,picked.project.clip(id)?.duration ?? 1)
+                needsDisplay = true;return
+            }
             // 磁石が効くメインでは左端を動かすと全体が詰まるので、見た目の位置ではなく長さで決める
             let limits = original.trimLimits(id, edge: edge); to = min(max(to, limits.lowerBound), limits.upperBound)
             var next = original; next.trim(id, edge: edge, to: to)
@@ -514,6 +560,7 @@ final class TimelineNSView: NSView {
     }
 
     private var preview: Project?
+    private var linkedTrim:(ids:Set<UUID>,method:TrimMethod)?
     private var trimNote: (Int, Int)?
     private var dragOffset: Double = 0
     private func autoscroll(_ p: CGPoint) {
@@ -540,7 +587,7 @@ final class TimelineNSView: NSView {
                     editor.selection = made
                 } else { editor.edit("移動") { $0.move(ids, by: delta, trackDelta: track) } }
             } else if !moved, let id = clickedForSingle { editor.selection = project.expandingGroups([id]) }
-        case .trim: if let next = preview { preview = nil; editor.edit("長さの変更") { $0 = next } }
+        case .trim: if let next = preview { preview = nil; editor.edit(linkedTrim?.method.rawValue ?? "長さの変更") { $0 = next } }
         case .band(let a, _, let base): if hypot(p.x - a.x, p.y - a.y) < 3 { if base.isEmpty { editor.selection = []; editor.pickedTransition = nil }; if p.x > headerWidth { editor.playback.seek(min(frameAt(p.x), project.duration)) } }
         default: break
         }
@@ -633,6 +680,21 @@ final class TimelineNSView: NSView {
             if m?.kind == .video, c?.isFrozen == false { add("再生位置のコマで止める") { [editor] in editor.freeze() } }
             add("複製") { [editor] in editor.duplicate() }
             add("コピー") { [editor] in editor.copy() }
+            add("複数点トリム…") { [editor] in editor.tools(.trim) }
+            add("属性を選んで貼り付け…") { [editor] in editor.tools(.attributes) }
+            if let l = project.locate(id),l.track != project.mainIndex,!project.tracks[l.track].isLocked,let c {
+                let frame = frameAt(p.x).clamped(to:c.start...(c.end-1))
+                add("この位置を主映像に接続",enabled:project.mainTrack?.clip(at:frame) != nil && project.tracks[l.track].sync != .fixed) { [editor] in
+                    do { try editor.apply("主映像との接続") { try $0.connect(id,at:frame) } }
+                    catch { editor.toast = error.localizedDescription }
+                }
+                add(c.attachment == .fixed ? "時刻固定を解除":"このクリップの時刻を固定") { [editor] in
+                    editor.edit("クリップの追従") { $0.update(id) { $0.attachment = c.attachment == .fixed ? nil:.fixed } }
+                }
+                if c.connectionOffset != nil {
+                    add("接続位置を自動に戻す") { [editor] in editor.edit("接続を自動に戻す") { $0.update(id) { $0.attachment = nil } } }
+                }
+            }
             add("見た目を貼り付け", enabled: editor.canPasteStyle) { [editor] in editor.pasteStyle() }
             menu.addItem(.separator())
             if c?.mediaID != nil || c?.isPlaceholder == true { add("素材を差し替える…") { [editor] in editor.pickFiles { urls in editor.importMedia(urls) { editor.fill(from: id, with: $0) } } } }
@@ -666,6 +728,14 @@ final class TimelineNSView: NSView {
             let id = project.tracks[t].id
             add("映像トラックを増やす") { [editor] in editor.edit("トラックの追加") { $0.addTrack(.video) } }
             add("音声トラックを増やす") { [editor] in editor.edit("トラックの追加") { $0.addTrack(.audio) } }
+            if t != project.mainIndex {
+                for behavior in TrackSync.allCases {
+                    let checked = project.tracks[t].sync == behavior ? "✓ ":""
+                    add(checked+"同期設定・"+behavior.rawValue) { [editor] in
+                        editor.edit("トラックの同期") { p in if let i = p.trackIndex(id) { p.tracks[i].sync = behavior } }
+                    }
+                }
+            }
             add("このトラックを消す", enabled: t != project.mainIndex) { [editor] in editor.edit("トラックの削除") { $0.removeTrack(id) } }
         case .ruler:
             add("ここにマーカー") { [editor] in editor.playback.seek(self.frameAt(p.x)); editor.toggleMarker() }

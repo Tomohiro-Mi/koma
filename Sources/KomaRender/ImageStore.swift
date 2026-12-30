@@ -55,6 +55,9 @@ public final class ImageStore: @unchecked Sendable {
     public static let shared = ImageStore()
     private final class Box { let image: CIImage; init(_ i: CIImage) { image = i } }
     private let cache = NSCache<NSString, Box>()
+    private let masters:NSCache<NSString,Box> = {
+        let c = NSCache<NSString,Box>();c.countLimit = 6;c.totalCostLimit = 512*1024*1024;return c
+    }()
     private let queue = DispatchQueue(label: "koma.images", qos: .userInitiated, attributes: .concurrent)
     private let lock = NSLock()
     private var pending: Set<String> = []
@@ -72,6 +75,16 @@ public final class ImageStore: @unchecked Sendable {
         return image
     }
 
+    /// Keep the embedded color profile and optional HEIF gain map for a
+    /// high-bit-depth export. Preview thumbnails retain their smaller cache.
+    func master(_ path:String,hdr:Bool) -> CIImage? {
+        let key = "\(hdr)-\(path)" as NSString
+        if let hit = masters.object(forKey:key) { return hit.image }
+        guard let source = CIImage(contentsOf:URL(fileURLWithPath:path),options:[.applyOrientationProperty:true,.expandToHDR:hdr]),
+              source.extent.width > 0,source.extent.height > 0,source.extent.width <= 100000,source.extent.height <= 100000 else { return nil }
+        masters.setObject(Box(source),forKey:key,cost:Int(source.extent.width*source.extent.height*8))
+        return source
+    }
     public func prefetch(_ path: String, maxPixel: Int) {
         let k = key(path, Self.bucket(maxPixel))
         lock.lock()
@@ -104,9 +117,9 @@ public final class LUTStore: @unchecked Sendable {
     private var tables: [String: Table?] = [:]
     private let lock = NSLock()
 
-    public func table(_ path: String) -> Table? {
+    public func table(_ path: String, reload: Bool = false) -> Table? {
         lock.lock(); defer { lock.unlock() }
-        if let t = tables[path] { return t }
+        if !reload, let t = tables[path] { return t }
         let t = (try? String(contentsOfFile: path, encoding: .utf8)).flatMap(Self.parse)
         tables[path] = t
         return t
@@ -129,33 +142,62 @@ public final class LUTStore: @unchecked Sendable {
         var low: [Float] = [0, 0, 0], high: [Float] = [1, 1, 1]
         var values: [Float] = []
         for raw in text.split(whereSeparator: \.isNewline) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") { continue }
+            let line = raw.prefix { $0 != "#" }.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
             let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
             switch parts[0] {
             case "TITLE": title = line.dropFirst(5).trimmingCharacters(in: CharacterSet(charactersIn: " \""))
-            case "LUT_3D_SIZE": size = Int(parts.last ?? "") ?? 0; values.reserveCapacity(size * size * size * 4)
+            case "LUT_3D_SIZE":
+                guard size == 0, let n = Int(parts.last ?? ""), (2...128).contains(n) else { return nil }
+                size = n; values.reserveCapacity(n*n*n*4)
             case "LUT_1D_SIZE": return nil
             case "DOMAIN_MIN": low = parts.dropFirst().compactMap { Float($0) }
             case "DOMAIN_MAX": high = parts.dropFirst().compactMap { Float($0) }
             default:
                 let rgb = parts.compactMap { Float($0) }
-                if rgb.count >= 3 { values += [rgb[0], rgb[1], rgb[2], 1] }
+                if let first = parts.first, Float(first) != nil {
+                    guard size > 0, values.count < size*size*size*4, rgb.count == 3, rgb.allSatisfy(\.isFinite) else { return nil }
+                    values += [rgb[0], rgb[1], rgb[2], 1]
+                }
             }
         }
         guard (2...128).contains(size), values.count == size * size * size * 4, low.count == 3, high.count == 3 else { return nil }
-        // Core Image が扱える格子は 64 まで
-        if size > 64 { (values, size) = resample(values, size, 64) }
+        guard (0..<3).allSatisfy({ low[$0].isFinite && high[$0].isFinite && (high[$0]-low[$0]).isFinite && high[$0] > low[$0] }) else { return nil }
+        // .cube の入力範囲を Core Image の 0…1 に合わせる。大きい表も最近点でなく三線形補間で縮小する。
+        let remap = low.contains(where: { $0 != 0 }) || high.contains(where: { $0 != 1 })
+        if size > 64 || remap {
+            (values, size) = resample(values, size, remap ? 64 : min(64,size), low, high)
+        }
         return Table(size: size, data: values.withUnsafeBufferPointer { Data(buffer: $0) }, title: title)
     }
 
-    private static func resample(_ v: [Float], _ n: Int, _ m: Int) -> ([Float], Int) {
-        var out: [Float] = []
-        out.reserveCapacity(m * m * m * 4)
-        for b in 0..<m { for g in 0..<m { for r in 0..<m {
-            let k = { (i: Int) in Int((Double(i) / Double(m - 1) * Double(n - 1)).rounded()) }
-            let at = (k(b) * n * n + k(g) * n + k(r)) * 4
-            out += v[at..<(at + 4)]
+    private static func resample(_ v: [Float], _ n: Int, _ m: Int, _ low: [Float], _ high: [Float]) -> ([Float], Int) {
+        struct Axis {
+            let i: Int
+            let f: Float
+        }
+        func axis(_ channel: Int) -> [Axis] {
+            (0..<m).map { index in
+                let input = Float(index) / Float(m-1)
+                let source = ((input - low[channel]) / (high[channel] - low[channel])).clamped(to: 0...1)
+                let position = source * Float(n-1), i = min(n-2, Int(position))
+                return Axis(i: i, f: position - Float(i))
+            }
+        }
+        let red = axis(0), green = axis(1), blue = axis(2)
+        var out = [Float](); out.reserveCapacity(m*m*m*4)
+        func mix(_ a: Float, _ b: Float, _ t: Float) -> Float { a*(1-t) + b*t }
+        for b in blue { for g in green { for r in red {
+            let base = ((b.i*n+g.i)*n+r.i)*4
+            for i in 0...2 {
+                func plane(_ k: Int) -> Float {
+                    let a = mix(v[k], v[k+4], r.f)
+                    let c = mix(v[k+4*n], v[k+4*n+4], r.f)
+                    return mix(a, c, g.f)
+                }
+                out.append(mix(plane(base+i), plane(base+i+4*n*n), b.f))
+            }
+            out.append(1)
         } } }
         return (out, m)
     }

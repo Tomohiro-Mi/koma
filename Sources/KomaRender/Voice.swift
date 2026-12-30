@@ -5,34 +5,37 @@ import KomaCore
 /// 声を聞き取りやすくした音のファイルを作る。雑音を減らす処理は macOS に入っている声の分離を使い、外には送らない。
 enum VoiceCleaner {
     static let rate = 48000.0
-    static func key(_ path: String, _ r: ClosedRange<Double>, _ v: VoiceCare) -> String {
-        "voice:\(path)#\(r.lowerBound)-\(r.upperBound)n\(Int((v.noise * 100).rounded()))c\(Int((v.clarity * 100).rounded()))"
+    static func key(_ path: String, _ r: ClosedRange<Double>, _ v: VoiceCare, stream:Int = 0) -> String {
+        "voice:\(stream):\(path)#\(r.lowerBound)-\(r.upperBound)n\(Int((v.noise * 100).rounded()))c\(Int((v.clarity * 100).rounded()))"
     }
 
     /// 端を少し動かしただけで作り直さずに済むよう、1分刻みに広げた範囲
-    static func range(_ c: Clip, _ m: MediaItem, _ visible: Range<Int>, _ fps: Int) -> ClosedRange<Double> {
-        let a = c.sourceTime(atLocal: Double(visible.lowerBound - c.start), fps: fps), b = c.sourceTime(atLocal: Double(visible.upperBound - c.start), fps: fps)
+    static func range(_ c: Clip, _ m: MediaItem, _ visible: Range<Int>, _ fps: FrameRate) -> ClosedRange<Double> {
+        let delta = c.audio.patch.seconds * Double(fps)
+        let range = c.sourceWindow((visible.lowerBound-Int(ceil(delta)))..<(visible.upperBound-Int(floor(delta))),fps:fps)
+        let a = range.lowerBound,b = range.upperBound
         let lo = max(0, (min(a, b) / 60).rounded(.down) * 60), hi = min(m.duration, (max(a, b) / 60).rounded(.up) * 60)
         return lo...max(lo + 0.1, hi)
     }
 
-    static func file(_ path: String, _ r: ClosedRange<Double>, _ care: VoiceCare, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
-        let url = CacheFolder.folder("voice-v1").appendingPathComponent(CacheFolder.key(CacheFolder.stamp(path) + key(path, r, care)) + ".m4a")
+    static func file(_ path: String, _ r: ClosedRange<Double>, _ care: VoiceCare, stream: Int = 0, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+        let url = CacheFolder.folder("voice-v1").appendingPathComponent(CacheFolder.key(CacheFolder.stamp(path) + key(path, r, care, stream:stream)) + ".m4a")
         if FileManager.default.fileExists(atPath: url.path) { return url }
-        guard let e = await AssetStore.shared.load(path), let track = e.audio else { throw CocoaError(.fileReadUnknown) }
+        guard let e = await AssetStore.shared.load(path), e.streams.indices.contains(stream) else { throw CocoaError(.fileReadUnknown) }
+        let track = e.streams[stream]
         let format = try await track.load(.formatDescriptions).first?.audioStreamBasicDescription
         let channels = (format?.mChannelsPerFrame ?? 1) >= 2 ? 2 : 1
         let temp = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".m4a")
-        let work = Task.detached(priority: .userInitiated) {
+        try await MediaWork.perform { flag in
             defer { try? FileManager.default.removeItem(at: temp) }
-            try render(e, track, r, care, channels, to: temp, progress)
+            try render(e, track, r, care, channels, to: temp, flag, progress)
+            try flag.check()
             _ = try FileManager.default.replaceItemAt(url, withItemAt: temp)
         }
-        try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
         return url
     }
 
-    private static func render(_ e: AssetStore.Entry, _ track: AVAssetTrack, _ r: ClosedRange<Double>, _ care: VoiceCare, _ channels: Int, to url: URL, _ progress: (Double) -> Void) throws {
+    private static func render(_ e: AssetStore.Entry, _ track: AVAssetTrack, _ r: ClosedRange<Double>, _ care: VoiceCare, _ channels: Int, to url: URL, _ flag: MediaWork.Cancellation, _ progress: (Double) -> Void) throws {
         let source = try Source(e, track, r, channels), total = Int(((r.upperBound - r.lowerBound) * rate).rounded())
         let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: AVAudioChannelCount(channels))!
         let file = try AVAudioFile(forWriting: url, settings: [AVFormatIDKey: kAudioFormatAppleLossless, AVSampleRateKey: rate, AVNumberOfChannelsKey: channels, AVEncoderBitDepthHintKey: 16], commonFormat: .pcmFormatFloat32, interleaved: false)
@@ -40,7 +43,7 @@ enum VoiceCleaner {
         var polish = Polish(care.clarity, channels), done = 0, shown = 0.0
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)!
         while done < total {
-            try Task.checkCancellation()
+            try flag.check()
             let n = min(4096, total - done)
             if let isolator { try isolator.next(n, into: buffer, wet: Float(care.noise)) } else { source.read(n, into: buffer.floatChannelData!); buffer.frameLength = AVAudioFrameCount(n) }
             polish.run(buffer.floatChannelData!, n)
@@ -64,7 +67,7 @@ enum VoiceCleaner {
                 AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false,
             ])
             reader.add(out)
-            reader.timeRange = CMTimeRange(start: e.audioRange.start + CMTime(seconds: r.lowerBound, preferredTimescale: 48000), duration: CMTime(seconds: r.upperBound - r.lowerBound, preferredTimescale: 48000))
+            reader.timeRange = CMTimeRange(start: e.range(track).start + CMTime(seconds: r.lowerBound, preferredTimescale: 48000), duration: CMTime(seconds: r.upperBound - r.lowerBound, preferredTimescale: 48000))
             guard reader.startReading() else { throw reader.error ?? CocoaError(.fileReadUnknown) }
         }
         func read(_ n: Int, into to: UnsafePointer<UnsafeMutablePointer<Float>>) {
@@ -170,7 +173,7 @@ public enum LevelMatcher {
         }
         return out
     }
-    static func measure(_ clip: Clip, _ m: MediaItem, _ fps: Int) async -> (Double, Double)? {
+    static func measure(_ clip: Clip, _ m: MediaItem, _ fps: FrameRate) async -> (Double, Double)? {
         var c = clip
         c.start = 0; c.keyframes = [:]; c.transition = nil; c.isEnabled = true
         c.audio.volume = 1; c.audio.level = nil; c.audio.fadeIn = 0; c.audio.fadeOut = 0; c.audio.role = .voice; c.audio.ducksMusic = false

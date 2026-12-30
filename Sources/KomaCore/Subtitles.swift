@@ -4,6 +4,7 @@ public struct SubtitleCue: Equatable, Sendable {
     public var start: Double
     public var end: Double
     public var text: String
+    public var speaker: String?
     public init(start: Double, end: Double, text: String) { self.start = start; self.end = end; self.text = text }
 }
 
@@ -14,7 +15,7 @@ public enum SubRip {
             let lines = block.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
             guard let k = lines.firstIndex(where: { $0.contains("-->") }) else { return nil }
             let parts = lines[k].components(separatedBy: "-->")
-            guard parts.count == 2, let a = time(parts[0]), let b = time(parts[1]), b > a else { return nil }
+            guard parts.count == 2, let a = time(parts[0]), let b = time(parts[1]), b > a, a >= 0, b <= 2_000_000 else { return nil }
             let text = lines[(k + 1)...].joined(separator: "\n")
                 .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
             return text.isEmpty ? nil : SubtitleCue(start: a, end: b, text: text)
@@ -27,8 +28,9 @@ public enum SubRip {
 
     private static func time(_ raw: String) -> Double? {
         let token = raw.trimmingCharacters(in: .whitespaces).split(separator: " ").first.map(String.init) ?? ""
-        let parts = token.replacingOccurrences(of: ",", with: ".").split(separator: ":").compactMap { Double($0) }
-        guard parts.count >= 2 else { return nil }
+        let fields = token.replacingOccurrences(of: ",", with: ".").split(separator: ":", omittingEmptySubsequences:false)
+        let parts = fields.compactMap { Double($0) }
+        guard (2...3).contains(parts.count), fields.count == parts.count, parts.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return nil }
         return parts.reduce(0) { $0 * 60 + $1 }
     }
 

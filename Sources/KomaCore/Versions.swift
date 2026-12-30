@@ -23,19 +23,31 @@ public struct VersionStore: Sendable {
             .compactMap { u in Self.date(u).map { Entry(url: u, date: $0) } }.sorted { $0.date > $1.date }
     }
 
-    public func load(_ e: Entry) throws -> Project { try ProjectFile.decode((Data(contentsOf: e.url) as NSData).decompressed(using: .zlib) as Data) }
+    public func load(_ e: Entry, from file: URL? = nil) throws -> Project {
+        let data = try (Data(contentsOf: e.url) as NSData).decompressed(using: .zlib) as Data
+        let origin = file ?? source(e.url.deletingLastPathComponent()).map { URL(fileURLWithPath: $0) }
+        return try ProjectFile.decode(data, relativeTo: origin)
+    }
+
+    private func source(_ directory: URL) -> String? {
+        try? String(contentsOf: directory.appendingPathComponent("source.txt"), encoding: .utf8)
+    }
 
     /// いまの状態を残す。force でなければ、前に残してから間もないときは何もしない。前と同じ内容なら残さない。
     @discardableResult
     public func add(_ p: Project, from file: URL? = nil, force: Bool = false, now: Date = Date()) throws -> Bool {
         let before = list(p.id)
-        if let last = before.first {
-            if !force, now.timeIntervalSince(last.date) < Self.interval, now >= last.date { return false }
-            if let old = try? load(last), old.isSameWork(as: p) { return false }
-        }
         let dir = folder(p.id)
+        if let last = before.first {
+            // フォルダーごと移動した直後は、編集がなくても復元先を更新する。
+            if let file, source(dir) != file.path {
+                try? file.path.write(to: dir.appendingPathComponent("source.txt"), atomically: true, encoding: .utf8)
+            }
+            if !force, now.timeIntervalSince(last.date) < Self.interval, now >= last.date { return false }
+            if let old = try? load(last, from: file), old.isSameWork(as: p) { return false }
+        }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let data = try (ProjectFile.encode(p) as NSData).compressed(using: .zlib) as Data
+        let data = try (ProjectFile.encode(p, relativeTo: file) as NSData).compressed(using: .zlib) as Data
         var stamp = Int(now.timeIntervalSince1970 * 1000)
         while FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(stamp).\(Self.ext)").path) { stamp += 1 }
         try data.write(to: dir.appendingPathComponent("\(stamp).\(Self.ext)"), options: .atomic)
@@ -60,9 +72,9 @@ public struct VersionStore: Sendable {
     /// そのファイルから最後に残した状態
     public func latest(for file: URL) -> (Project, Date)? {
         let dirs = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-        let all = dirs.filter { (try? String(contentsOf: $0.appendingPathComponent("source.txt"), encoding: .utf8)) == file.path }
+        let all = dirs.filter { source($0) == file.path }
             .compactMap { UUID(uuidString: $0.lastPathComponent) }.flatMap(list).sorted { $0.date > $1.date }
-        for e in all { if let p = try? load(e) { return (p, e.date) } }
+        for e in all { if let p = try? load(e, from: file) { return (p, e.date) } }
         return nil
     }
 }
@@ -74,6 +86,7 @@ extension Project {
             var p = p
             // 保存すると日時は秒までになる
             p.createdAt = .distantPast
+            p.formatVersion = Project.currentFormat
             for i in p.media.indices { let m = p.media[i]; p.media[i].score = nil; p.media[i].isUtility = nil; p.media[i].highlight = nil; p.media[i].focusX = nil; p.media[i].focusY = nil; p.media[i].beatMap = m.kind == .audio ? nil : m.beatMap; p.media[i].createdAt = nil }
             return p
         }

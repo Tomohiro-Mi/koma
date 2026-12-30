@@ -84,11 +84,13 @@ public final class MotionTracker {
         return (p[k] * (1 - u) + p[k + 1] * u) * (1 - v) + (p[k + w] * (1 - u) + p[k + w + 1] * u) * v
     }
 
-    private func track(_ a: [Level], _ b: [Level], _ x: Float, _ y: Float) -> (Float, Float)? {
+    private func track(_ a: [Level], _ b: [Level], _ x: Float, _ y: Float, maxLevel:Int = 4,
+                       guess:SIMD2<Float> = .zero, cutoff:Float = 14) -> (Float, Float)? {
         let r = Self.radius, n = (2 * r + 1) * (2 * r + 1)
         var gx = [Float](repeating: 0, count: n), gy = gx, base = gx
-        var fx: Float = 0, fy: Float = 0
-        for l in stride(from: a.count - 1, through: 0, by: -1) {
+        let top = min(maxLevel,a.count-1)
+        var fx = guess.x/Float(2 << top),fy = guess.y/Float(2 << top)
+        for l in stride(from:top, through: 0, by: -1) {
             let w = a[l].w, h = a[l].h, s = 1 / Float(1 << l)
             // 画素の中心どうしを合わせる
             let px = (x + 0.5) * s - 0.5, py = (y + 0.5) * s - 0.5
@@ -124,7 +126,8 @@ public final class MotionTracker {
                     if ux * ux + uy * uy < 0.0004 { break }
                 }
             }
-            if l == 0, !isInside || error / Float(n) > 14 { return nil }
+            if !fx.isFinite || !fy.isFinite { return nil }
+            if l == 0, !isInside || error / Float(n) > cutoff { return nil }
         }
         return (fx, fy)
     }
@@ -315,5 +318,70 @@ public struct StabilizerPlan: Sendable {
             for (p, q, half) in [(a.0, d.0, 0.5), (a.1, d.1, 0.5 * aspect)] where abs(p) > 1e-9 { u = min(u, ((p > 0 ? half : -half) + q) / p) }
         }
         return u > 0.05 ? 1 / u : 20
+    }
+}
+
+extension MotionTracker {
+    /// Reuse the stabilization pyramid, retaining identities and checking each
+    /// match in reverse. For a multi-view solve do not fit a single global 2D
+    /// transform, as that would reject points with useful depth parallax.
+    public final class Features {
+        private struct Key {
+            var id:Int
+            var p,velocity:SIMD2<Float>
+        }
+        private let tracker:MotionTracker
+        private var keys = [Key]()
+        private var counter = 0
+        private var frame = 0
+        public let limit:Int
+        public init(width:Int,height:Int,limit:Int = 130) {
+            self.tracker = MotionTracker(width:width,height:height);self.limit = limit.clamped(to:12...160)
+        }
+        public func advance(_ gray:[UInt8],excluding:UnitRect? = nil,detail:Bool = false) -> [FeatureTracks.Dot] {
+            let w = tracker.width,h = tracker.height
+            guard w>=16,h>=16,w<=16384,h<=16384,gray.count == w*h else { return [] }
+            let levels = gray.withUnsafeBufferPointer { tracker.pyramid($0.baseAddress!,w) }
+            var found = [Key]()
+            let margin:Float = 6
+            func inside(_ p:SIMD2<Float>)->Bool {
+                guard p.x>=margin,p.y>=margin,p.x<Float(w)-margin-1,p.y<Float(h)-margin-1 else { return false }
+                if let r = excluding {
+                    let x = (Double(p.x)+0.5)/Double(w),y = (Double(p.y)+0.5)/Double(h)
+                    if x>=r.x && x<=r.x+r.w && y>=r.y && y<=r.y+r.h { return false }
+                }
+                return true
+            }
+            if let before = tracker.previous {
+                for key in keys {
+                    let top = frame <= 1 ? 3:(detail ? 2:1)
+                    guard let (x,y) = tracker.track(before,levels,key.p.x,key.p.y,maxLevel:top,guess:key.velocity,cutoff:19) else { continue }
+                    let offset = SIMD2<Float>(x,y),p = key.p+offset
+                    guard inside(p),let (a,b) = tracker.track(levels,before,p.x,p.y,maxLevel:0,guess:-offset,cutoff:19),
+                          hypot(x+a,y+b) <= (detail ? 0.65:0.93) else { continue }
+                    found.append(Key(id:key.id,p:p,velocity:offset))
+                }
+            }
+            if found.count<limit && (found.count<limit*4/5 || frame%9 == 0) {
+                let candidates = tracker.corners(levels[0])
+                // Co-prime iteration spreads even a small quota across the frame.
+                var jump = max(1,candidates.count/2)
+                func gcd(_ a:Int,_ b:Int)->Int { b == 0 ? a:gcd(b,a%b) }
+                while gcd(jump,candidates.count)>1 { jump += 1 }
+                let spacing = Float(max(8,min(w,h)/24))
+                for j in candidates.indices where found.count<limit {
+                    let pair = candidates[j*jump%candidates.count]
+                    let pt = SIMD2<Float>(pair.0,pair.1)
+                    if !inside(pt) || found.contains(where:{ k in
+                        let v = k.p-pt
+                        return v.x*v.x+v.y*v.y < spacing*spacing
+                    }) { continue }
+                    found.append(Key(id:counter,p:pt,velocity:.zero))
+                    counter += 1
+                }
+            }
+            tracker.previous = levels;keys = found;frame += 1
+            return found.map { FeatureTracks.Dot($0.id,Double($0.p.x)+0.5,Double($0.p.y)+0.5) }
+        }
     }
 }

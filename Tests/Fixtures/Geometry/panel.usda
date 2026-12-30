@@ -1,0 +1,12 @@
+#usda 1.0
+(
+    defaultPrim = "Panel"
+    upAxis = "Y"
+    metersPerUnit = 1
+)
+def Mesh "Panel" {
+    int[] faceVertexCounts = [3,3]
+    int[] faceVertexIndices = [0,1,2,0,2,3]
+    point3f[] points = [(-1,-1,0),(1,-1,0),(1,1,0),(-1,1,0)]
+    uniform token subdivisionScheme = "none"
+}

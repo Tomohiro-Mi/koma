@@ -6,10 +6,11 @@ import Foundation
 public struct ProjectSettings: Codable, Equatable, Sendable {
     public var width: Int
     public var height: Int
-    public var fps: Int
+    public var fps: FrameRate
     public var background: BackgroundSpec
+    public var timecodeOffset:Int?
 
-    public init(width: Int = 1920, height: Int = 1080, fps: Int = 30, background: BackgroundSpec = .init(.solid, .black)) {
+    public init(width: Int = 1920, height: Int = 1080, fps: FrameRate = 30, background: BackgroundSpec = .init(.solid, .black)) {
         self.width = width; self.height = height; self.fps = fps; self.background = background
     }
     public var size: CGSize { CGSize(width: width, height: height) }
@@ -67,19 +68,37 @@ public struct Marker: Identifiable, Codable, Equatable, Sendable {
 }
 
 public struct Project: Codable, Equatable, Identifiable, Sendable {
-    public static let currentFormat = 1
+    public static let currentFormat = 3
     public var formatVersion = Project.currentFormat
     public var id = UUID()
     public var name: String
     public var createdAt = Date()
     public var settings: ProjectSettings
     public var media: [MediaItem] = []
+    public var smartBins: [MediaQuery]?
+    public var previewOptions: ProxyOptions?
     /// 下のレイヤーから順に並ぶ映像トラックと、続く音声トラック
     public var tracks: [Track] = []
     public var markers: [Marker] = []
     /// メイントラックの隙間を自動で詰める
     public var isMagnetic = true
     public var masterVolume = 1.0
+    public var mixer: MixerSettings?
+    /// 編集中のタイムラインは従来の tracks。ほかの章も素材一覧・画面サイズ・fps を共有する。
+    public var sequenceBank: [FilmSequence]?
+    public var sequenceKey: UUID?
+    public var sequenceName: String?
+    public var review: ReviewLog?
+    /// 素材ごとコピーした作品では、隣の Media と LUT をフォルダーごと移動できる。
+    public var usesRelativePaths: Bool?
+    /// 台本と、台詞ごとのテイク
+    public var screenplay: Screenplay?
+    /// アフレコの一覧
+    public var voiceCues: [VoiceCue]?
+    /// 立体音響（Atmos 用）の配置
+    public var spatial: SpatialMix?
+    /// 撮影素材から出力までを ACES でそろえる設定
+    public var colorFlow: ColorFlow?
 
     public init(name: String, settings: ProjectSettings = .init()) {
         self.name = name
@@ -92,11 +111,16 @@ public struct Project: Codable, Equatable, Identifiable, Sendable {
         ]
     }
 
-    public var fps: Int { settings.fps }
+    public var fps: FrameRate { settings.fps }
     public func seconds(_ frame: Int) -> Double { Double(frame) / Double(settings.fps) }
     public func frames(_ seconds: Double) -> Int { Int((seconds * Double(settings.fps)).rounded()) }
 
-    public var duration: Int { tracks.flatMap(\.clips).map(\.end).max() ?? 0 }
+    public var duration: Int {
+        // 再生のたびに、サイズの大きい Clip の配列を作り直さない。
+        var end = 0
+        for track in tracks { for i in track.clips.indices { end = max(end, track.clips[i].end) } }
+        return end
+    }
     public var videoTracks: [Track] { tracks.filter { $0.kind == .video } }
     public var audioTracks: [Track] { tracks.filter { $0.kind == .audio } }
     public var mainTrack: Track? { tracks.first { $0.kind == .video } }
@@ -139,8 +163,15 @@ public struct MediaItem: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var hasAudio: Bool
     public var createdAt: Date?
     public var isFavorite = false
+    /// 素材棚の分類。ファイルの場所は変えない。
+    public var bin: String?
+    public var log: MediaLog?
+    public var fingerprint: MediaFingerprint?
+    public var attachedProxy: String?
     /// 動画フレームの向き（EXIF の値。1 が正立）
     public var orientation = 1
+    /// 画素の横の伸び（アナモルフィック）。2 なら横を 2 倍に広げて映す。nil は正方形の画素。
+    public var squeeze: Double?
     /// 解析結果（未解析なら nil）
     public var focusX: Double?
     public var focusY: Double?
@@ -174,7 +205,17 @@ public struct MediaItem: Identifiable, Codable, Equatable, Hashable, Sendable {
     }
 
     public var url: URL { URL(fileURLWithPath: path) }
-    public var aspect: Double { height > 0 ? Double(width) / Double(height) : 1 }
+    public static let squeezes: [Double] = [1.25, 1.3, 1.33, 1.5, 1.6, 1.65, 1.8, 2]
+    /// 記録された画素数のままの比率
+    public var storedAspect: Double { height > 0 ? Double(width) / Double(height) : 1 }
+    /// 画面に映すときの比率
+    public var aspect: Double { storedAspect * stretch.width / stretch.height }
+    /// 正方形の画素で数えた大きさ。縦向きに回した素材は、もとの横方向（いまの縦）へ伸ばす。
+    public var displaySize: CGSize { CGSize(width: Double(width) * stretch.width, height: Double(height) * stretch.height) }
+    private var stretch: CGSize {
+        guard let squeeze, squeeze.isFinite, (0.25...4).contains(squeeze) else { return CGSize(width: 1, height: 1) }
+        return orientation >= 5 ? CGSize(width: 1, height: squeeze) : CGSize(width: squeeze, height: 1)
+    }
     public func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
@@ -190,6 +231,10 @@ public struct Track: Identifiable, Codable, Equatable, Sendable {
     public var isMuted = false
     public var isHidden = false
     public var isLocked = false
+    public var captionLanguage: String?
+    public var syncMode:TrackSync?
+    /// 描画用に展開したタイムラインだけで使う。一時的な子の所属先。
+    public var renderParent: UUID?
     public var volume = 1.0
     public init(kind: TrackKind, name: String, clips: [Clip] = []) {
         self.kind = kind; self.name = name; self.clips = clips
@@ -202,11 +247,14 @@ public struct Track: Identifiable, Codable, Equatable, Sendable {
 
 public enum ClipContent: Codable, Equatable, Sendable {
     case media(UUID)
+    case sequence(UUID)
     /// テンプレートの空き枠。素材を重ねると置き換わる。
     case placeholder(String)
     case title(TitleSpec)
     case background(BackgroundSpec)
     case overlay(OverlaySpec)
+    case graphic(GraphicSpec)
+    case scene(Scene3D)
     /// 下のレイヤーすべてに色とエフェクトをかける
     case adjustment
 }
@@ -357,11 +405,11 @@ public struct EffectInstance: Identifiable, Codable, Equatable, Sendable {
     }
 
     /// 変わり方のひな形を当てる。at は「一瞬だけ」の中心。
-    public mutating func shape(_ s: EffectShape, duration: Int, fps: Int, at local: Int) {
+    public mutating func shape(_ s: EffectShape, duration: Int, fps: FrameRate, at local: Int) {
         let top = peak > 0.01 ? peak : 0.5, last = max(1, duration - 1)
         func key(_ t: Int, _ v: Double, _ e: Easing) -> Keyframe { Keyframe(time: t, value: v, easing: e) }
         amount = top
-        let part = max(1, min(fps, last / 2))
+        let part = max(1, min(fps.base, last / 2))
         switch s {
         case .steady: keyframes = nil
         case .grow: keyframes = [key(0, 0, .linear), key(last, top, .linear)]
@@ -482,6 +530,7 @@ public enum AudioRole: String, Codable, CaseIterable, Sendable {
 }
 
 public struct AudioSpec: Codable, Equatable, Hashable, Sendable {
+    public var routing: AudioPatch?
     public var volume = 1.0
     public var fadeIn = 0
     public var fadeOut = 0
@@ -519,15 +568,26 @@ public struct Clip: Identifiable, Codable, Equatable, Sendable {
     public var id = UUID()
     public var name = ""
     public var content: ClipContent
+    public var speaker: String?
+    public var takes: [SourceTake]?
+    /// 複合クリップの中身の映像だけを固定した MOV。音と編集用の元データは子シーケンスから読む。
+    public var renderedVideo: UUID?
     public var start: Int
     public var duration: Int
     public var isEnabled = true
     public var groupID: UUID?
+    public var attachment:StoryAttachment?
 
     // 時間
-    public var sourceStart = 0.0
+    public var sourceStart = 0.0 {
+        didSet {
+            guard let saved = takes, oldValue != sourceStart else { return }
+            takes = saved.map { SourceTake(media: $0.media, start: $0.start + (sourceStart - oldValue)) }
+        }
+    }
     public var speed = 1.0
     public var speedCurve: SpeedCurve = .constant
+    public var timeMap:TimeMap?
     public var isReversed = false
     /// sourceStart の1コマを、長さの間ずっと映す
     public var isFrozen = false
@@ -540,6 +600,9 @@ public struct Clip: Identifiable, Codable, Equatable, Sendable {
     public var cell: UnitRect = .full
     public var crop = CropInsets()
     public var transform = Transform2D()
+    public var composite:LayerRig?
+    public var layerFamily:UUID?
+    public var reframe: MotionTrail?
     public var focusX = 0.5
     public var focusY = 0.5
     public var flipH = false
@@ -559,6 +622,7 @@ public struct Clip: Identifiable, Codable, Equatable, Sendable {
     public var colorMatch: ColorMatch?
     public var filterID: String?
     public var filterAmount = 1.0
+    public var gradeGraph:ColorGraph?
     public var lutPath: String?
     public var lutAmount = 1.0
     public var film: FilmLook?
@@ -568,6 +632,10 @@ public struct Clip: Identifiable, Codable, Equatable, Sendable {
     public var removesBackground = false
 
     // 動き
+    public var designOffset: Double?
+    /// Progress must cover the original animation even after a blade edit.
+    public var signalWindow: SignalWindow?
+    public var blurAmount: Double?
     public var animIn: LayerAnimation?
     public var animOut: LayerAnimation?
     public var animLoop: LayerAnimation?
@@ -585,8 +653,9 @@ public struct Clip: Identifiable, Codable, Equatable, Sendable {
     public var range: Range<Int> { start..<end }
 
     /// クリップ先頭からのフレーム数を素材の時刻（秒）に直す。逆再生でも順方向の時刻を返す。
-    public func sourceTime(atLocal frame: Double, fps: Int) -> Double {
+    public func sourceTime(atLocal frame: Double, fps: FrameRate) -> Double {
         if isFrozen { return sourceStart }
+        if let timeMap,duration > 0 { return sourceStart+timeMap.offset(frame/Double(duration),mirrored:isReversed) }
         let length = Double(duration) / Double(fps) * speed
         guard duration > 0 else { return sourceStart }
         let u = frame / Double(duration)
@@ -595,7 +664,7 @@ public struct Clip: Identifiable, Codable, Equatable, Sendable {
         return sourceStart + length * (isReversed ? 1 - p : p)
     }
 
-    public func sourceLength(fps: Int) -> Double { Double(duration) / Double(fps) * sourceRate }
+    public func sourceLength(fps: FrameRate) -> Double { isFrozen ? 0 : timeMap?.span ?? Double(duration) / Double(fps) * sourceRate }
     /// 1秒の間に素材が何秒進むか。静止では進まない。
     public var sourceRate: Double { isFrozen ? 0 : speed }
 
@@ -619,7 +688,12 @@ public struct Clip: Identifiable, Codable, Equatable, Sendable {
         case .rotation: transform.rotation
         case .opacity: opacity
         case .volume: audio.volume
-        case .blur: 0
+        case .blur: blurAmount ?? 0
+        case .draw: graphic?.progress ?? 1
+        case .orbit: scene?.yaw ?? 0
+        case .tilt: scene?.pitch ?? 0
+        case .distance: scene?.distance ?? 4.6
+        case .lightAngle: scene?.lightAngle ?? -42
         }
     }
 
@@ -631,7 +705,12 @@ public struct Clip: Identifiable, Codable, Equatable, Sendable {
         case .rotation: transform.rotation = v
         case .opacity: opacity = v
         case .volume: audio.volume = v
-        case .blur: break
+        case .blur: blurAmount = v == 0 ? nil : v
+        case .draw: graphic?.progress = v
+        case .orbit: scene?.yaw = v
+        case .tilt: scene?.pitch = v
+        case .distance: scene?.distance = v
+        case .lightAngle: scene?.lightAngle = v
         }
     }
 
@@ -763,6 +842,8 @@ public struct TitleElement: Identifiable, Codable, Equatable, Hashable, Sendable
     public var animIn: LayerAnimation?
     public var animOut: LayerAnimation?
     public var animLoop: LayerAnimation?
+    public var letterEffects:[GlyphAnimation]?
+    public var typography:[TypeSpan]?
     public var delay = 0.0
 
     public init(kind: Kind) { self.kind = kind }

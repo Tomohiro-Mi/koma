@@ -40,7 +40,7 @@ struct ProjectInspector: View {
                 TextField("名前", text: $name).textFieldStyle(.plain).padding(.horizontal, 8).frame(height: 26).background(Ink.canvas, in: RoundedRectangle(cornerRadius: 4)).onSubmit { editor.rename(name) }.onAppear { name = p.name }.onChange(of: p.name) { name = p.name }
                 Text("縦横").font(.system(size: 12)).foregroundStyle(Ink.dim)
                 Chips(options: AspectPreset.allCases.map { ($0, $0.label) }, selected: AspectPreset.matching(p.settings)) { a in if let a { set(a) } }
-                PickRow(label: "コマ数", value: Binding(get: { p.fps }, set: { v in editor.edit("コマ数") { $0.setFPS(v) } }), options: [24, 25, 30, 50, 60].map { ($0, "毎秒 \($0)") })
+                PickRow(label: "コマ数", value: Binding(get: { p.fps }, set: { v in editor.edit("コマ数") { $0.setFPS(v) } }), options: FrameRate.choices.map { ($0, "毎秒 \($0)") })
                 ValueRow(label: "全体の音量", value: Binding(get: { p.masterVolume }, set: { v in editor.edit("全体の音量", merging: true) { $0.masterVolume = v } }), range: 0...2, initial: 1)
             }
         }
@@ -152,6 +152,7 @@ struct ClipInspector: View {
             if !many, let m = item, m.isMissing { MissingNote(item: m) }
             if isAudio {
                 AudioSection(c: c)
+                if !many { KeyframeGraph(clip: c, audioOnly: true) }
                 TimeSection(c: c)
             } else {
                 HStack(spacing: 2) {
@@ -165,10 +166,21 @@ struct ClipInspector: View {
                     .overlay(alignment: .bottom) { Rectangle().fill(Ink.canvas).frame(height: 1) }
                 switch panel {
                 case .place:
+                    if !many, c.sequenceID != nil {
+                        HStack {
+                            Button("中を編集") { editor.intoSequence(c) }.buttonStyle(MarkButton())
+                            Button("シーケンス一覧…") { editor.tools(.sequence) }.buttonStyle(QuietButton())
+                        }.padding(.horizontal,12)
+                    }
                     if !many, c.isTitle { TitleSection(clip: c) }
+                    if !many, let g = c.graphic { GraphicInspector(g: g) }
+                    if !many, let scene = c.scene { SceneInspector(clip: c, scene: scene) }
                     if !many, case .overlay(let o) = c.content { OverlaySection(spec: o) }
                     if !many, case .background(let b) = c.content { Group2("背景") { BackgroundEditor(spec: Binding(get: { b }, set: { v in editor.change("背景") { $0.content = .background(v) } })) } }
-                    if case .adjustment = c.content {} else { PlaceSection(c: c) }
+                    if case .adjustment = c.content {} else {
+                        PlaceSection(c: c)
+                        if !many { KeyframeGraph(clip: c, audioOnly: false) }
+                    }
                     let isTimed = clips.contains { (editor.project.mediaItem(for: $0)?.kind ?? .photo) != .photo }
                     if isTimed { TimeSection(c: c) }
                     if hasPicture { FrameSection(c: c); MotionSection(c: c) }
@@ -221,6 +233,7 @@ struct TitleSection: View {
                         .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(which == n && texts.count > 1 ? Ink.mark.opacity(0.7) : .clear))
                 }
                 Text("改行は Option + Return").font(.system(size: 10)).foregroundStyle(Ink.faint)
+                Button("文字の動きと部分書式…") { editor.tools(.typography) }.buttonStyle(QuietButton(wide:true))
             }
         }
         .onChange(of: focused) { if let f = focused { which = f } }
@@ -369,7 +382,7 @@ struct PlaceSection: View {
     let c: Clip
     @Environment(Editor.self) private var editor
     var body: some View {
-        Group2("位置と大きさ", isChanged: c.transform != Transform2D() || c.opacity != 1 || c.blend != .normal, reset: { editor.change("位置を戻す", merging: false) { $0.transform = Transform2D(); $0.opacity = 1; $0.blend = .normal; for k in [AnimProperty.x, .y, .scale, .rotation, .opacity] { $0.keyframes[k.rawValue] = nil } } }) {
+        Group2("位置と大きさ", isChanged: c.transform != Transform2D() || c.opacity != 1 || c.blend != .normal || c.blurAmount != nil, reset: { editor.change("位置を戻す", merging: false) { $0.transform = Transform2D(); $0.opacity = 1; $0.blend = .normal; $0.blurAmount = nil; for k in [AnimProperty.x, .y, .scale, .rotation, .opacity, .blur] { $0.keyframes[k.rawValue] = nil } } }) {
             VStack(spacing: 4) {
                 ValueRow(label: "大きさ", value: editor.bind(.scale), range: 0.05...4, initial: 1, key: editor.keyState(.scale))
                 ValueRow(label: "横", value: editor.bind(.x), range: -1...1, style: .signed, key: editor.keyState(.x))
@@ -382,7 +395,7 @@ struct PlaceSection: View {
                     HStack(spacing: 6) {
                         Button("前のキー") { editor.jumpKeyframe(-1) }.buttonStyle(QuietButton())
                         Button("次のキー") { editor.jumpKeyframe(1) }.buttonStyle(QuietButton())
-                        Menu("動き方") { ForEach(Easing.allCases, id: \.self) { e in Button(e.label) { editor.change("動き方", merging: false) { c in for k in c.keyframes.keys { for i in c.keyframes[k]!.indices { c.keyframes[k]![i].easing = e } } } } } }.menuStyle(.borderlessButton).font(.system(size: 12))
+                        Menu("動き方") { ForEach(Easing.allCases, id: \.self) { e in Button(e.label) { editor.change("動き方", merging: false) { c in for k in c.keyframes.keys { for i in c.keyframes[k]!.indices { c.keyframes[k]![i].easing = e; c.keyframes[k]![i].bezier = nil; c.keyframes[k]![i].section = nil } } } } } }.menuStyle(.borderlessButton).font(.system(size: 12))
                         Button("全部消す") { editor.change("キーフレームを消す", merging: false) { $0.keyframes = [:] } }.buttonStyle(QuietButton())
                     }
                 }
@@ -487,7 +500,7 @@ struct TimeSection: View {
     var body: some View {
         let kinds = editor.selectedClips.map { editor.project.mediaItem(for: $0)?.kind ?? .photo }
         let isVideo = editor.project.mediaItem(for: c)?.kind == .video && !editor.isAudioSelected
-        Group2("時間", isChanged: c.speed != 1 || c.speedCurve != .constant || c.isReversed || c.isSmooth) {
+        Group2("時間", isChanged: c.speed != 1 || c.hasTimeCurve || c.isReversed || c.isSmooth) {
             VStack(alignment: .leading, spacing: 7) {
                 LengthRow()
                 if c.isFrozen { Text("1コマを止めて映しています").font(.system(size: 11)).foregroundStyle(Ink.dim) }
@@ -495,12 +508,21 @@ struct TimeSection: View {
                     if editor.single != nil, let m = editor.project.mediaItem(for: c), m.kind != .photo, !BuiltInAudio.isBuiltIn(m.path), m.duration > c.sourceLength(fps: editor.project.fps) + 0.05 { SlipStrip(c: c, item: m) }
                     ValueRow(label: "速さ", value: Binding(get: { c.speed }, set: { v in let ids = editor.selection; editor.edit("速さ", merging: true) { p in for id in ids { p.setSpeed(id, v) } } }), range: 0.1...8, initial: 1, style: .times)
                     Chips(options: [0.25, 0.5, 1, 1.5, 2, 4].map { ($0, String(format: "%g倍", $0)) }, selected: c.speed) { v in let ids = editor.selection; editor.edit("速さ") { p in for id in ids { p.setSpeed(id, v) } } }
-                    Text("速さの変化").font(.system(size: 12)).foregroundStyle(Ink.dim)
-                    Chips(options: SpeedCurve.allCases.map { ($0, $0.label) }, selected: c.speedCurve) { v in editor.change("速さの変化", merging: false) { $0.speedCurve = v } }
+                    if editor.single != nil {
+                        Button(c.timeMap == nil ? "時間カーブ・音声付き逆再生…" : "時間カーブを編集…") { editor.tools(.retime) }.buttonStyle(QuietButton(wide:true))
+                    }
+                    Text(c.timeMap == nil ? "速さの変化":"下の設定で時間カーブを置き換えます").font(.system(size:12)).foregroundStyle(Ink.dim)
+                    Chips(options:SpeedCurve.allCases.map { ($0.rawValue,$0.label) },selected:c.timeMap == nil ? c.speedCurve.rawValue:"") { v in
+                        editor.change("速さの変化",merging:false) {
+                            $0.timeMap = nil;$0.speedCurve = SpeedCurve(rawValue:v) ?? .constant
+                        }
+                    }
                     if isVideo {
                         Toggle("足りないコマを作ってなめらかに", isOn: editor.bind("なめらかなスロー", \.isSmooth, false)).toggleStyle(.checkbox).font(.system(size: 12))
                         if c.isSmooth, !Refiner.lacksFrames(c, editor.project) { Text("いまの速さではコマが足りています").font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true) }
-                        Toggle("逆再生（音は消えます）", isOn: editor.bind("逆再生", \.isReversed, false)).toggleStyle(.checkbox).font(.system(size: 12))
+                        if !editor.selectedClips.contains(where:{ $0.timeMap != nil }) {
+                            Toggle("逆再生（音は消えます）", isOn: editor.bind("逆再生", \.isReversed, false)).toggleStyle(.checkbox).font(.system(size: 12))
+                        }
                         if editor.single != nil { Button("再生位置のコマで止める") { editor.freeze() }.buttonStyle(QuietButton(wide: true)) }
                     }
                 }
@@ -542,6 +564,7 @@ struct ColorSection: View {
     var body: some View {
         Group2("フィルター") {
             VStack(alignment: .leading, spacing: 6) {
+                Button(c.gradeGraph.map { "カラーノードを編集　\($0.nodes.count)" } ?? "カラーノード・Log 変換…") { editor.tools(.grade) }.buttonStyle(QuietButton(wide:true))
                 HStack(spacing: 6) {
                     Button(Filters.preset(c.filterID)?.label ?? "選ぶ") { editor.tab = .filters; editor.showsFilms = false }.buttonStyle(QuietButton(wide: true))
                     if c.filterID != nil { Button("外す") { editor.change("フィルター", merging: false) { $0.filterID = nil } }.buttonStyle(QuietButton()) }
@@ -654,7 +677,7 @@ struct CutoutSection: View {
     let c: Clip
     @Environment(Editor.self) private var editor
     var body: some View {
-        Group2("くり抜き・合成", open: false, isChanged: c.mask.shape != .none || c.chromaKey.isEnabled || c.removesBackground) {
+        Group2("くり抜き・合成", open: false, isChanged: c.mask.shape != .none || c.rig.keyer != nil || c.chromaKey.isEnabled || c.removesBackground) {
             VStack(alignment: .leading, spacing: 7) {
                 Toggle("人物だけを切り抜く", isOn: editor.bind("人物の切り抜き", \.removesBackground, false)).toggleStyle(.checkbox).font(.system(size: 12))
                 Text("形でくり抜く").font(.system(size: 12)).foregroundStyle(Ink.dim)
@@ -667,6 +690,7 @@ struct CutoutSection: View {
                     ValueRow(label: "境目のぼけ", value: editor.bind("くり抜き", \.mask.feather, 0.05), range: 0...0.6, initial: 0.05)
                     Toggle("内と外を逆にする", isOn: editor.bind("くり抜き", \.mask.isInverted, false)).toggleStyle(.checkbox).font(.system(size: 12))
                 }
+                Button(c.rig.keyer == nil ? "キーイングと色かぶり…":"キーイングを調整…") { editor.tools(.keyer) }.buttonStyle(QuietButton(wide:true))
                 Toggle("決まった色を透明にする（グリーンバック）", isOn: editor.bind("色を透明に", \.chromaKey.isEnabled, false)).toggleStyle(.checkbox).font(.system(size: 12))
                 if c.chromaKey.isEnabled {
                     ColorRow(label: "消す色", value: editor.bind("色を透明に", \.chromaKey.color, RGBA(0, 0.85, 0.2)))
@@ -687,6 +711,13 @@ struct AudioSection: View {
         if c.audio.role != .music, let m = editor.project.mediaItem(for: c), m.hasAudio, !BuiltInAudio.isBuiltIn(m.path) { VoiceSection(c: c) }
         Group2("音") {
             VStack(alignment: .leading, spacing: 6) {
+                if editor.single != nil, let item = editor.project.mediaItem(for: c), item.path.hasPrefix("builtin:pattern/") {
+                    Button("パターンを編集…") { editor.openBeat(c.id) }.buttonStyle(QuietButton(wide: true))
+                }
+                if editor.single != nil, let item = editor.project.mediaItem(for:c), BuiltInAudio.isScore(item.path) {
+                    Button("MIDI の音符を編集…") { editor.tools(.midi) }.buttonStyle(QuietButton(wide:true))
+                }
+                Button("ミキサーを開く") { editor.openMixer() }.buttonStyle(QuietButton(wide: true))
                 ValueRow(label: "音量", value: editor.bind(.volume), range: 0...3, initial: 1, key: editor.keyState(.volume))
                 Toggle("消音", isOn: editor.bind("消音", \.audio.isMuted, false)).toggleStyle(.checkbox).font(.system(size: 12))
                 ValueRow(label: "フェードイン", value: fade(\.audio.fadeIn), range: 0...8, style: .seconds)
@@ -720,7 +751,8 @@ struct VoiceSection: View {
                 if c.audio.voice != nil {
                     ValueRow(label: "雑音を減らす", value: bind(\.noise), range: 0...1, initial: 0.8)
                     ValueRow(label: "声をはっきり", value: bind(\.clarity), range: 0...1, initial: 0.4)
-                    if c.isReversed || c.isFrozen { note("逆再生や静止では、音は鳴りません") }
+                    if !c.audibleTime { note("この再生設定では、音は鳴りません") }
+                    else if c.usesReverseAudio { note("逆向きの区間には声の補正前の音を使います") }
                     else if Refiner.voiceFailed(c, editor.project) { Text("この音は処理できなかったため、元の音のまま鳴らしています").font(.system(size: 11)).foregroundStyle(Ink.warn).fixedSize(horizontal: false, vertical: true) }
                     else { note("声だけを残すので、音楽や波の音も小さくなります。残したいときは「雑音を減らす」を弱めてください") }
                 }

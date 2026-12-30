@@ -5,7 +5,14 @@ import KomaCore
 
 /// 生成物の置き場所
 public enum CacheFolder {
-    public static let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Koma", isDirectory: true)
+    public static let root: URL = {
+        #if DEBUG
+        if let drive = ProcessInfo.processInfo.environment["KOMA_DRIVE"] {
+            return URL(fileURLWithPath: drive, isDirectory: true).appendingPathComponent("cache", isDirectory: true)
+        }
+        #endif
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Koma", isDirectory: true)
+    }()
     public static func folder(_ name: String) -> URL {
         let u = root.appendingPathComponent(name, isDirectory: true)
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
@@ -22,7 +29,7 @@ public enum CacheFolder {
 /// 内蔵の音源。プロジェクトには `builtin:` で始まる名前だけを残し、必要になったら作り直す。
 public enum BuiltInAudio {
     static let scheme = "builtin:"
-    private static let locks = NameLocks()
+    static let locks = NameLocks()
 
     public static func isBuiltIn(_ path: String) -> Bool { path.hasPrefix(scheme) }
 
@@ -31,6 +38,25 @@ public enum BuiltInAudio {
         var m = MediaItem(kind: .audio, path: "\(scheme)music/\(style.id)/\(d)/\(seed)", name: style.name, duration: d, hasAudio: true)
         m.beatMap = Music.beatMap(style: style, duration: d)
         return m
+    }
+
+    public static func pattern(_ grid: BeatPattern) throws -> MediaItem {
+        guard grid.valid else { throw CocoaError(.fileReadCorruptFile) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let code = try encoder.encode(grid).base64EncodedString().replacingOccurrences(of: "/", with: "_")
+        var m = MediaItem(kind: .audio, path: "\(scheme)pattern/\(code)",
+                          name: "ビート・\(grid.bpm) BPM・\(grid.bars * grid.loops) 小節", duration: grid.duration, hasAudio: true)
+        m.beatMap = BeatMap.regular(bpm: Double(grid.bpm), duration: grid.duration)
+        return m
+    }
+
+    public static func pattern(in path: String) -> BeatPattern? {
+        let prefix = scheme + "pattern/"
+        guard path.hasPrefix(prefix), path.utf8.count <= 16384,
+              let data = Data(base64Encoded: String(path.dropFirst(prefix.count)).replacingOccurrences(of: "_", with: "/")),
+              let grid = try? JSONDecoder().decode(BeatPattern.self, from: data), grid.valid else { return nil }
+        return grid
     }
 
     public static func effect(_ id: String) -> MediaItem? {
@@ -42,12 +68,18 @@ public enum BuiltInAudio {
 
     /// 実ファイルを返す。無ければ合成する（音楽は数秒かかる）。
     public static func file(_ path: String) throws -> URL {
+        if isScore(path) { return try scoreFile(path) }
         let parts = path.dropFirst(scheme.count).split(separator: "/").map(String.init)
-        let url = CacheFolder.folder("audio-v1").appendingPathComponent(parts.joined(separator: "-") + ".m4a")
+        let name = parts.first == "pattern" ? "grid-v1-" + CacheFolder.key(path) : parts.joined(separator: "-")
+        let url = CacheFolder.folder("audio-v1").appendingPathComponent(name + ".m4a")
         return try locks.with(path) {
             if FileManager.default.fileExists(atPath: url.path) { return url }
             let buffer: StereoBuffer?
+            var repeats = 1
             switch parts.first {
+            case "pattern":
+                guard let grid = pattern(in: path) else { throw CocoaError(.fileReadCorruptFile) }
+                buffer = try grid.renderCycle(); repeats = grid.loops
             case "music" where parts.count == 4: buffer = Music.style(parts[1]).map { Music.render($0, duration: Double(parts[2]) ?? 30, seed: UInt64(parts[3]) ?? 1) }
             case "sfx" where parts.count == 2: buffer = SoundEffects.render(parts[1])
             default: buffer = nil
@@ -55,8 +87,11 @@ public enum BuiltInAudio {
             guard let buffer else { throw CocoaError(.fileNoSuchFile) }
             // 途中で止まっても壊れたファイルを残さない
             let temp = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".m4a")
-            try buffer.write(to: temp)
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: temp)
+            defer { try? FileManager.default.removeItem(at: temp) }
+            try buffer.write(to: temp, repetitions: repeats)
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: temp)
+            } else { try FileManager.default.moveItem(at: temp, to: url) }
             return url
         }
     }
@@ -100,8 +135,15 @@ public final class AssetStore: @unchecked Sendable {
         public let asset: AVURLAsset
         public let video: AVAssetTrack?, audio: AVAssetTrack?
         public let videoRange: CMTimeRange, audioRange: CMTimeRange
+        public let streams: [AVAssetTrack]
+        let soundRanges: [CMTimeRange]
+        func range(_ audio:AVAssetTrack) -> CMTimeRange {
+            if let i = streams.firstIndex(where:{ $0.trackID == audio.trackID }) { return soundRanges[i] }
+            return audioRange
+        }
         public let frameDuration: Double
         public let isHDR: Bool
+        let colorHint:VideoSignal?
     }
     private var entries: [String: Entry] = [:]
     private let lock = NSLock()
@@ -120,9 +162,16 @@ public final class AssetStore: @unchecked Sendable {
         guard let tracks = try? await asset.load(.tracks) else { return nil }
         let video = tracks.first { $0.mediaType == .video }, audio = tracks.first { $0.mediaType == .audio }
         let vr = (try? await video?.load(.timeRange)) ?? .zero, ar = (try? await audio?.load(.timeRange)) ?? .zero
+        let streams = tracks.filter { $0.mediaType == .audio }
+        var ranges = [CMTimeRange]()
+        for track in streams {
+            let span = track == audio ? ar : ((try? await track.load(.timeRange)) ?? .zero)
+            ranges.append(span)
+        }
         let rate = Double((try? await video?.load(.nominalFrameRate)) ?? 30)
         let hdr = ((try? await video?.load(.mediaCharacteristics)) ?? []).contains(.containsHDRVideo)
-        let e = Entry(asset: asset, video: video, audio: audio, videoRange: vr, audioRange: ar, frameDuration: 1 / max(1, rate > 0 ? rate : 30), isHDR: hdr)
+        let fallback = await SourceColor.missingTag(asset,track:video)
+        let e = Entry(asset: asset, video: video, audio: audio, videoRange: vr, audioRange: ar, streams: streams, soundRanges:ranges, frameDuration: 1 / max(1, rate > 0 ? rate : 30), isHDR: hdr || fallback?.hdr == true,colorHint:fallback)
         store(path, e)
         return e
     }

@@ -57,7 +57,7 @@ private final class Assembler {
     let options: TemplateOptions
     let theme: Theme
     let all: [MediaItem]
-    let width: Int, height: Int, fps: Int
+    let width: Int, height: Int, fps: FrameRate
     let beatTimes: [Double]
     let period: Double
     let barOffset: Int
@@ -311,7 +311,9 @@ private final class Assembler {
     func opening() {
         var n = beats(4.2, min: 6)
         n += ((barOffset - (cursor + n)) % 4 + 4) % 4
-        let texts = theme.openingSlots.map { slot -> String in
+        let neutral = !template.usesYear && theme.openingSlots.contains { if case .year = $0 { return true }; return false }
+        let openingID = neutral ? "simpleSub" : theme.opening
+        let texts = neutral ? [options.title, options.subtitle] : theme.openingSlots.map { slot -> String in
             switch slot {
             case .year: template.structure == .countdown ? String(options.year + 1) : String(options.year)
             case .title: options.title
@@ -320,7 +322,7 @@ private final class Assembler {
         }
         if theme.usesCards {
             let (s, e) = card(n)
-            title(theme.opening, texts, from: s, to: e, onCard: true)
+            title(openingID, texts, from: s, to: e, onCard: true)
             sound("pop", at: s + 2, volume: 0.5)
         } else {
             // いちばん良い1枚を暗くぼかして背景に使う
@@ -334,7 +336,7 @@ private final class Assembler {
                 main.append(c)
                 cursor += n
             } else { _ = card(n) }
-            title(theme.opening, texts, from: 0, to: frame(cursor))
+            title(openingID, texts, from: 0, to: frame(cursor))
             sound(theme.id == "vhs" ? "rewind" : "impact", at: 0, volume: 0.35)
         }
         markers.append(Marker(frame: 0, kind: .chapter, name: "オープニング"))
@@ -365,7 +367,7 @@ private final class Assembler {
         }
         if template.structure != .credits {
             var texts = [options.ending]
-            if theme.ending == "thanks" { texts.append("See you in \(options.year + 1)") }
+            if theme.ending == "thanks" { texts.append(template.usesYear ? "See you in \(options.year + 1)" : "") }
             title(theme.ending, texts, from: s, to: e, onCard: theme.usesCards)
         }
         markers.append(Marker(frame: s, kind: .chapter, name: "エンディング"))
@@ -589,7 +591,7 @@ private final class Assembler {
             let n = count - i
             let s = frame(cursor)
             show(item, beats: beats(3.4, min: 4))
-            title("countdown", ["\(n)"], from: s, to: s + fps)
+            title("countdown", ["\(n)"], from: s, to: s + fps.base)
             sound("beep", at: s, volume: 0.25)
         }
         cursor += 0

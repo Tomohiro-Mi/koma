@@ -48,7 +48,7 @@ enum Kernels {
         if failed.contains(name) { return nil }
         guard let source = source(name, library) else { return nil }
         do {
-            let k = try CIKernel.kernels(withMetalString: prelude + source).first { $0.name == name }
+            let k = try CIKernel.kernels(withMetalString: prelude + graphFunctions + source).first { $0.name == name }
             compiled[name] = k
             return k
         } catch {
@@ -130,7 +130,28 @@ enum Kernels {
 
     // MARK: 色・形
 
-    static let baseSource = """
+    static let baseSource = lensSource + portraitSource + compositeSource + screenSource + graphSource + """
+    [[stitchable]] float4 matteCurve(coreimage::sample_t m, float amount) {
+      float v = smoothstep(0.46*amount, 1.0-0.46*amount, m.r);
+      return float4(float3(v),1.0);
+    }
+    [[stitchable]] float4 plateBlend(coreimage::sample_t plate,coreimage::sample_t mask, float offset) {
+      float k = saturate(1.0-mask.r);
+      return float4(max(float3(0.0),plate.rgb+float3(offset)*plate.a)*k,plate.a*k);
+    }
+    [[stitchable]] float4 layerMatte(coreimage::sample_t src, coreimage::sample_t matte, float luminance, float inverted) {
+      float a = saturate(mix(matte.a,luma(matte.rgb),luminance));
+      return src * mix(a,1.0-a,inverted);
+    }
+    [[stitchable]] float4 motionAverage(coreimage::sample_t a, coreimage::sample_t b, coreimage::sample_t c, coreimage::sample_t d, coreimage::sample_t e) {
+      return (a + b + c + d + e) * 0.2;
+    }
+    [[stitchable]] float4 surroundFill(coreimage::sample_t a, coreimage::sample_t b, coreimage::sample_t c, coreimage::sample_t source) {
+      float3 broad = c.a > 0.0001 ? c.rgb / c.a : source.rgb;
+      float3 mid = mix(broad,b.rgb/max(0.0001,b.a),smoothstep(0.01,0.16,b.a));
+      float3 fine = mix(mid,a.rgb/max(0.0001,a.a),smoothstep(0.01,0.16,a.a));
+      return float4(fine * source.a,source.a);
+    }
     [[stitchable]] float4 grade(coreimage::sample_t s, float4 p0, float4 p1, float4 p2, float3 lift, float3 gam, float3 gain) {
       if (s.a <= 0.0) return s;
       float3 c = max(s.rgb / s.a, 0.0);

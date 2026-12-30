@@ -6,26 +6,96 @@ import Vision
 
 /// 描画に必要な情報を固めた、変更されないスナップショット
 public final class RenderPlan: @unchecked Sendable {
-    public struct Window { public let from: Clip?; public let to: Clip; public let start: Int; public let end: Int; public let type: String }
-    struct Row { let track: Track; let windows: [Window] }
+    public final class Window: Sendable {
+        // Keep one immutable track buffer. Copying two full clips per cut
+        // was expensive even for a mix update that only reads the IDs.
+        private let clips: [Clip]
+        private let position: Int
+        let fromID: UUID?, toID: UUID
+        public let start: Int, end: Int, type: String
+        public var from: Clip? { fromID == nil ? nil : clips[position - 1] }
+        public var to: Clip { clips[position] }
+        fileprivate init(_ clips: [Clip], _ position: Int, paired: Bool, start: Int, end: Int, type: String) {
+            self.clips = clips
+            self.position = position
+            fromID = paired ? clips[position - 1].id : nil
+            toID = clips[position].id
+            self.start = start; self.end = end; self.type = type
+        }
+    }
+    /// 生成時に切り替えの前後を索引化。タイムラインは昇順・重なりなしが通常だが、
+    /// 旧データでこの前提を満たさない行は従来の「最初に見つかったもの」を使う。
+    struct Row {
+        let track: Track
+        let windows: [Window]
+        let byClip: [UUID: [Window]]
+        let ordered: Bool
+        let windowsOrdered: Bool
+        init(_ t: Track) {
+            track = t
+            windows = RenderPlan.windows(t)
+            byClip = RenderPlan.index(windows)
+            ordered = t.clips.indices.dropFirst().allSatisfy { t.clips[$0 - 1].end <= t.clips[$0].start }
+            windowsOrdered = Self.sorted(windows)
+        }
+        private static func sorted(_ w: [Window]) -> Bool {
+            w.indices.dropFirst().allSatisfy { w[$0 - 1].end <= w[$0].start }
+        }
+        private func find(_ count: Int, _ isPast: (Int) -> Bool) -> Int {
+            var lo = 0, hi = count
+            while lo < hi { let m = (lo + hi) / 2; if isPast(m) { lo = m + 1 } else { hi = m } }
+            return lo
+        }
+        func clip(at frame: Double) -> Clip? {
+            if !ordered { return track.clips.first { Double($0.start) <= frame && frame < Double($0.end) } }
+            let i = find(track.clips.count) { Double(track.clips[$0].end) <= frame }
+            return i < track.clips.count && Double(track.clips[i].start) <= frame ? track.clips[i] : nil
+        }
+        func transition(at frame: Double) -> Window? {
+            if !windowsOrdered { return windows.first { Double($0.start) <= frame && frame < Double($0.end) } }
+            let i = find(windows.count) { Double(windows[$0].end) <= frame }
+            return i < windows.count && Double(windows[i].start) <= frame ? windows[i] : nil
+        }
+    }
+    static func index(_ windows: [Window]) -> [UUID: [Window]] {
+        var index: [UUID: [Window]] = [:]
+        for w in windows {
+            index[w.toID, default: []].append(w)
+            if let from = w.fromID { index[from, default: []].append(w) }
+        }
+        return index
+    }
 
     public let project: Project
+    let layout: DeliveryLayout
+    let master:MasterSignal
+    let review:ReviewRenderer?
+    let isolate:UUID?
     let media: [UUID: MediaItem]
     let rows: [Row]
+    let childRows: [UUID:[Row]]
+    let layers:LayerIndex
+    var inputRows: [Row] { childRows.isEmpty ? rows : rows + childRows.values.flatMap { $0 } }
     /// 拍の位置（秒）
     let beats: [Double]
 
-    public init(_ project: Project) {
-        self.project = project
+    public init(_ project: Project, layout: DeliveryLayout = .reflow, master:MasterSignal = MasterSignal(), stamp:ReviewStamp? = nil,isolate:UUID? = nil) {
+        self.isolate = isolate
+        review = stamp.map(ReviewRenderer.init)
+        self.master = master
+        let project = project.renderTimeline
+        self.project = project; self.layout = layout
         media = Dictionary(project.media.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        rows = project.tracks.filter { $0.kind == .video && !$0.isHidden }.map { Row(track: $0, windows: Self.windows($0)) }
+        let visible = project.tracks.filter { $0.kind == .video && !$0.isHidden }
+        layers = LayerIndex(visible,size:project.settings.size)
+        rows = visible.filter { $0.renderParent == nil }.map(Row.init)
+        childRows = Dictionary(grouping:visible.filter { $0.renderParent != nil },by:{ $0.renderParent! }).mapValues { $0.map(Row.init) }
         var b = project.beatFrames.map { Double($0) / Double(project.fps) }
         if b.count < 2 {
             // マーカーが無ければ BGM の拍を使う
             for t in project.audioTracks { for c in t.clips where c.audio.role == .music {
                 guard let map = project.mediaItem(for: c)?.beatMap else { continue }
-                let s = Double(c.start) / Double(project.fps), e = Double(c.end) / Double(project.fps)
-                b += map.beats.map { s + ($0 - c.sourceStart) / c.speed }.filter { $0 >= s && $0 < e }
+                b += SourceVisits(c,fps:project.fps).beats(map).map { $0.frame/Double(project.fps) }
             } }
             b.sort()
         }
@@ -34,29 +104,36 @@ public final class RenderPlan: @unchecked Sendable {
 
     /// 切り替えの区間。境目を中央に置き、両側のクリップの半分を超えない長さに収める。
     public static func windows(_ track: Track) -> [Window] {
-        track.clips.enumerated().compactMap { i, clip in
-            guard let t = clip.transition, clip.isEnabled else { return nil }
-            let prev = i > 0 && track.clips[i - 1].end == clip.start && track.clips[i - 1].isEnabled ? track.clips[i - 1] : nil
-            guard let prev else {
-                let d = min(t.duration, clip.duration)
-                return Window(from: nil, to: clip, start: clip.start, end: clip.start + d, type: t.type)
-            }
-            let d = min(t.duration, prev.duration, clip.duration)
-            guard d >= 2 else { return nil }
-            return Window(from: prev, to: clip, start: clip.start - d / 2, end: clip.start - d / 2 + d, type: t.type)
+        let clips = track.clips
+        var result = [Window]()
+        for i in clips.indices {
+            guard let t = clips[i].transition, clips[i].isEnabled else { continue }
+            let edge = clips[i].start
+            let paired = i > 0 && clips[i-1].end == edge && clips[i-1].isEnabled
+            let d = min(t.duration, clips[i].duration, paired ? clips[i-1].duration : Int.max)
+            guard !paired || d >= 2 else { continue }
+            let start = paired ? edge - d/2 : edge
+            result.append(Window(clips,i,paired:paired,start:start,end:start+d,type:t.type))
         }
+        return result
     }
 
     /// クリップが画面に現れうる範囲（切り替えののりしろを含む）
     public func visibleRange(_ clip: Clip, in windows: [Window]) -> Range<Int> {
         var lo = clip.start, hi = clip.end
         for w in windows {
-            if w.to.id == clip.id { lo = min(lo, w.start) }
-            if w.from?.id == clip.id { hi = max(hi, w.end) }
+            if w.toID == clip.id { lo = min(lo, w.start) }
+            if w.fromID == clip.id { hi = max(hi, w.end) }
         }
         return lo..<max(lo + 1, hi)
     }
 
+    /// 実際に拍がある区間だけで反応し、曲の終了後は静かに戻る。
+    func pulse(_ t: Double) -> Double {
+        guard let first = beats.first, let last = beats.last, beats.count > 1, t >= first, t <= last + 0.45 else { return 0 }
+        if t > last { return exp(-12 * (t - last)) }
+        return exp(-6 * beatPhase(t))
+    }
     func beatPhase(_ t: Double) -> Double {
         guard beats.count > 1 else { return (t * 2) - (t * 2).rounded(.down) }
         var lo = 0, hi = beats.count
@@ -69,13 +146,15 @@ public final class RenderPlan: @unchecked Sendable {
 
 public final class FrameRenderer: @unchecked Sendable {
     public static let shared = FrameRenderer()
+    static let wide = FrameRenderer(extended:true)
     public typealias Source = (Clip) -> CIImage?
 
     public let context: CIContext
     private let cubes = NSCache<NSString, NSData>()
 
-    public init() {
-        let options: [CIContextOption: Any] = [.workingColorSpace: ColorSpaces.srgb, .workingFormat: CIFormat.RGBAh, .cacheIntermediates: false, .name: "koma"]
+    public init(extended:Bool = false) {
+        let working = extended ? CGColorSpace(name:CGColorSpace.extendedSRGB)! : ColorSpaces.srgb
+        let options: [CIContextOption: Any] = [.workingColorSpace: working, .workingFormat: CIFormat.RGBAh, .cacheIntermediates: false, .name: "koma"]
         if let device = MTLCreateSystemDefaultDevice() { context = CIContext(mtlDevice: device, options: options) } else { context = CIContext(options: options) }
     }
 
@@ -84,25 +163,68 @@ public final class FrameRenderer: @unchecked Sendable {
     // MARK: 1フレーム
 
     public func render(_ plan: RenderPlan, frame: Double, size: CGSize, source: Source) -> CIImage {
+        let clean = picture(plan,frame:frame,size:size,source:source)
+        return plan.review?.draw(frame,plan:plan,picture:clean,size:size) ?? clean
+    }
+
+    private func picture(_ plan:RenderPlan,frame:Double,size:CGSize,source:Source) -> CIImage {
+        let original = plan.project.settings.size
+        guard plan.layout != .reflow, original.width > 0, original.height > 0,
+              abs(original.width * size.height - size.width * original.height) > max(original.width, original.height)
+        else { return contents(plan, frame: frame, size: size, source: source) }
+        let canvas = CGRect(origin: .zero, size: size)
+        let x = size.width / original.width, y = size.height / original.height
+        let k = plan.layout == .crop ? min(max(x, y), 4096 / max(original.width, original.height)) : min(x, y)
+        let work = CGSize(width: max(2, (original.width*k/2).rounded()*2), height: max(2, (original.height*k/2).rounded()*2))
+        let picture = contents(plan, frame: frame, size: work, source: source)
+        let cover = max(size.width / work.width, size.height / work.height)
+        func placed(_ scale: CGFloat) -> CIImage {
+            let dx = (size.width - work.width*scale)/2, dy = (size.height - work.height*scale)/2
+            return picture.transformed(by: CGAffineTransform(translationX: dx, y: dy).scaledBy(x: scale, y: scale))
+        }
+        if plan.layout == .crop { return placed(cover).cropped(to: canvas) }
+        let base: CIImage
+        if plan.layout == .blurred {
+            let faded = placed(cover).cropped(to: canvas).clampedToExtent()
+                .transformed(by: CGAffineTransform(scaleX: 0.2, y: 0.2), highQualityDownsample: true)
+                .applyingGaussianBlur(sigma: max(1, min(size.width,size.height)*0.009))
+                .transformed(by: CGAffineTransform(scaleX: 5, y: 5)).cropped(to: canvas)
+            base = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.36)).cropped(to: canvas).composited(over: faded)
+        } else { base = CIImage(color: .black).cropped(to: canvas) }
+        return placed(1).composited(over: base).cropped(to: canvas)
+    }
+
+    private func contents(_ plan: RenderPlan, frame: Double, size: CGSize, source: Source, group: UUID? = nil) -> CIImage {
         let canvas = CGRect(origin: .zero, size: size)
         let p = plan.project
         let t = frame / Double(p.fps)
-        var out = background(p.settings.background, size: size, time: t)
-        for row in plan.rows {
-            if let w = row.windows.first(where: { Double($0.start) <= frame && frame < Double($0.end) }) {
+        var out = group == nil && !plan.master.alpha ? background(p.settings.background, size:size, time:t) : CIImage(color:.clear).cropped(to:canvas)
+        let samples = LayerSamples()
+        if group == nil,let id = plan.isolate {
+            guard let c = p.clip(id),c.range.contains(Int(frame.rounded(.down))) else { return out }
+            if case .adjustment = c.content { /* the input is the composite of the rows below */ }
+            else { return layer(c,plan,frame,size,source,asMatte:true,samples:samples) ?? CIImage(color:.clear).cropped(to:canvas) }
+        }
+        for row in group.map({ plan.childRows[$0] ?? [] }) ?? plan.rows {
+            if let w = row.transition(at: frame) {
                 // 調整レイヤーは切り替えの対象にせず、そのまま効かせる
                 let clear = CIImage(color: .clear).cropped(to: canvas)
-                let a = w.from.flatMap { layer($0, plan, frame, size, source) } ?? clear
-                let b = layer(w.to, plan, frame, size, source) ?? clear
+                let a = w.from.flatMap { layer($0, plan, frame, size, source,samples:samples) } ?? clear
+                let b = layer(w.to, plan, frame, size, source,samples:samples) ?? clear
                 let progress = (frame - Double(w.start) + 0.5) / Double(w.end - w.start)
                 let mixed = transition(w.type, a, b, progress, size)
                 out = blend(mixed, over: out, mode: w.to.blend).cropped(to: canvas)
                 continue
             }
-            guard let clip = row.track.clips.first(where: { Double($0.start) <= frame && frame < Double($0.end) }), clip.isEnabled else { continue }
+            guard let clip = row.clip(at: frame), clip.isEnabled else { continue }
             if case .adjustment = clip.content {
-                out = adjust(out, clip, plan, frame, size)
-            } else if let image = layer(clip, plan, frame, size, source) {
+                if clip.composite?.graph != nil || clip.composite?.keyer != nil || clip.composite?.controls != nil || clip.composite?.portrait != nil || clip.composite?.pins != nil || clip.composite?.paint != nil || clip.composite?.lens != nil {
+                    if let result = layer(clip,plan,frame,size,source,samples:samples,backdrop:out) {
+                        out = result.composited(over:out).cropped(to:canvas)
+                    }
+                } else { out = adjust(out, clip, plan, frame, size) }
+                if group == nil && plan.isolate == clip.id { return out }
+            } else if let image = layer(clip, plan, frame, size, source,samples:samples) {
                 out = blend(image, over: out, mode: clip.blend).cropped(to: canvas)
             }
         }
@@ -118,7 +240,7 @@ public final class FrameRenderer: @unchecked Sendable {
     // MARK: 1クリップ
 
     /// 画面座標に置いた状態のクリップ
-    func layer(_ clip: Clip, _ plan: RenderPlan, _ frame: Double, _ size: CGSize, _ source: Source) -> CIImage? {
+    func rawLayer(_ clip: Clip, _ plan: RenderPlan, _ frame: Double, _ size: CGSize, _ source: Source,backdrop:CIImage? = nil) -> CIImage? {
         let fps = plan.project.fps
         let local = frame - Double(clip.start)
         let t = local / Double(fps)
@@ -133,12 +255,16 @@ public final class FrameRenderer: @unchecked Sendable {
         var moved = place
 
         switch clip.content {
+        case .sequence:
+            image = contents(plan,frame:frame,size:size,source:source,group:clip.id)
         case .media, .placeholder:
             guard let content = mediaLayer(clip, plan, local, size, source) else { return nil }
             image = content.image
             center = CGPoint(x: content.frame.midX, y: content.frame.midY)
         case .title(let spec):
-            guard let i = TitleRenderer.shared.image(spec, size: size, time: max(0, t), duration: Double(clip.duration) / Double(fps), placement: place) else { return nil }
+            guard let i = TitleRenderer.shared.image(spec, size: size, time: max(0, t), duration: Double(clip.duration) / Double(fps), placement: place, letters:plan.layers.letters(clip,local:local,rate:fps,size:size),
+                clock:LetterClock(time:clip.designTime(local,fps:fps),duration:Double(clip.duration)/Double(fps),fps:fps,
+                                  beat:plan.pulse(frame/Double(fps)),phase:plan.beatPhase(frame/Double(fps)))) else { return nil }
             image = i
             moved = Transform2D()
             let a = CGPoint(x: spec.anchorX - 0.5 + place.x, y: 0.5 - spec.anchorY - place.y)
@@ -148,12 +274,19 @@ public final class FrameRenderer: @unchecked Sendable {
         case .overlay(let spec):
             guard let i = OverlayRenderer.image(spec, size: size, time: t, frame: frame, plan: plan, clip: clip) else { return nil }
             image = i
+        case .graphic(let g):
+            guard let i = GraphicRenderer.image(g, size: size, time: clip.designTime(local, fps: fps),
+                                                progress: clip.value(.draw, atLocal: local), pulse: plan.pulse(frame / Double(fps))) else { return nil }
+            image = i
+        case .scene(let s):
+            guard let i = Studio3D.shared.image(s, clip: clip, size: size, local: local, fps: fps, pulse: plan.pulse(frame / Double(fps))) else { return nil }
+            image = i
         case .adjustment:
-            return nil
+            guard let backdrop else { return nil };image = backdrop
         }
 
         image = stylize(image, clip, plan, frame, size)
-        if anim.blur > 0 || clip.hasKeyframes(.blur) {
+        if anim.blur > 0 || clip.hasKeyframes(.blur) || (clip.blurAmount ?? 0) > 0 {
             let sigma = (anim.blur + clip.value(.blur, atLocal: local) * 0.05) * min(size.width, size.height)
             if sigma > 0.3 { image = image.applyingGaussianBlur(sigma: sigma) }
         }
@@ -189,10 +322,16 @@ public final class FrameRenderer: @unchecked Sendable {
         let cell = clip.cell.rect(in: size)
         if case .placeholder(let label) = clip.content { return (Self.placeholder(label, size: size, cell: cell), cell) }
         guard let id = clip.mediaID, let item = plan.media[id] else { return nil }
-        guard var image = item.kind == .photo ? photo(item, clip, size) : source(clip) else {
+        guard var image = item.kind == .photo ? photo(item, clip, size,plan.master) : source(clip) else {
             return (Self.placeholder("読み込めません\n\(item.name)", size: size, cell: cell), cell)
         }
+        if let table = plan.project.flowInput(clip) { image = flowIn(image, table) }
         if item.kind == .video, item.orientation != 1, let o = CGImagePropertyOrientation(rawValue: UInt32(item.orientation)) { image = image.oriented(o) }
+        if item.squeeze != nil, image.extent.height > 0, item.aspect > 0 {
+            // 代理ファイルはすでに正方形の画素のことがあるので、倍率ではなく仕上がりの比率に合わせる
+            let k = item.aspect / Double(image.extent.width / image.extent.height)
+            if abs(k - 1) > 0.002 { image = image.transformed(by: item.orientation >= 5 ? CGAffineTransform(scaleX: 1, y: 1 / k) : CGAffineTransform(scaleX: k, y: 1)) }
+        }
         image = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
         if clip.flipH || clip.flipV {
             let e = image.extent
@@ -213,13 +352,14 @@ public final class FrameRenderer: @unchecked Sendable {
         let isFit = clip.fit != .fill
         let base = isFit ? fitScale : fillScale
 
+        let focus = clip.framedFocus(local:local, fps:plan.project.fps)
         /// focus が枠の中に入るように、はみ出し分の範囲で位置を決める
         func place(_ scale: Double, _ shift: CGPoint) -> CIImage {
             let w = e.width * scale, h = e.height * scale
             let slackX = max(0, w - cell.width), slackY = max(0, h - cell.height)
             var x = cell.midX - w / 2, y = cell.midY - h / 2
-            if slackX > 0 { x = (cell.midX - w * clip.focusX).clamped(to: (cell.minX - slackX)...cell.minX); x = (x - shift.x * slackX).clamped(to: (cell.minX - slackX)...cell.minX) }
-            if slackY > 0 { y = (cell.midY - h * (1 - clip.focusY)).clamped(to: (cell.minY - slackY)...cell.minY); y = (y + shift.y * slackY).clamped(to: (cell.minY - slackY)...cell.minY) }
+            if slackX > 0 { x = (cell.midX - w * focus.x).clamped(to: (cell.minX - slackX)...cell.minX); x = (x - shift.x * slackX).clamped(to: (cell.minX - slackX)...cell.minX) }
+            if slackY > 0 { y = (cell.midY - h * (1 - focus.y)).clamped(to: (cell.minY - slackY)...cell.minY); y = (y + shift.y * slackY).clamped(to: (cell.minY - slackY)...cell.minY) }
             return image.transformed(by: CGAffineTransform(translationX: x, y: y).scaledBy(x: scale, y: scale), highQualityDownsample: scale < 0.6)
         }
         var placed = place(base * zoom, pan)
@@ -279,7 +419,8 @@ public final class FrameRenderer: @unchecked Sendable {
         }
     }
 
-    private func photo(_ item: MediaItem, _ clip: Clip, _ size: CGSize) -> CIImage? {
+    private func photo(_ item: MediaItem, _ clip: Clip, _ size: CGSize,_ master:MasterSignal) -> CIImage? {
+        if master.deep,let source = ImageStore.shared.master(item.path,hdr:master.color.hdr) { return source }
         // 切り抜きや拡大で粗くならないよう、使われる大きさに合わせて読む
         let cell = max(size.width * clip.cell.w, size.height * clip.cell.h)
         let crop = max(0.1, 1 - max(clip.crop.left + clip.crop.right, clip.crop.top + clip.crop.bottom))
@@ -289,6 +430,7 @@ public final class FrameRenderer: @unchecked Sendable {
     }
 
     func prefetch(_ plan: RenderPlan, from frame: Double, seconds: Double, size: CGSize) {
+        guard !plan.master.deep else { return }
         let hi = frame + seconds * Double(plan.project.fps)
         for row in plan.rows { for c in row.track.clips where Double(c.start) > frame && Double(c.start) < hi {
             guard let id = c.mediaID, let item = plan.media[id], item.kind == .photo else { continue }
@@ -311,7 +453,7 @@ public final class FrameRenderer: @unchecked Sendable {
         }
         if let f = clip.film {
             // 縁や角丸のある札は、そのままの形で揺らす。画面いっぱいの絵は、端が見えないよう少しだけ大きくする。
-            let isShape = switch clip.content { case .title, .overlay: true; default: false }
+            let isShape = switch clip.content { case .title, .overlay, .graphic, .scene: true; default: false }
             let isCard = isShape || clip.cornerRadius > 0 || clip.borderWidth > 0 || clip.removesBackground
             image = film(image, f, time: t, size: size, isCard: isCard)
         }
@@ -335,7 +477,7 @@ public final class FrameRenderer: @unchecked Sendable {
         return image
     }
 
-    private func cube(_ image: CIImage, _ table: LUTStore.Table, _ amount: Double) -> CIImage {
+    func cube(_ image: CIImage, _ table: LUTStore.Table, _ amount: Double) -> CIImage {
         let f = CIFilter.colorCubeWithColorSpace()
         f.inputImage = image; f.cubeDimension = Float(table.size); f.cubeData = table.data; f.colorSpace = ColorSpaces.srgb
         guard let out = f.outputImage else { return image }
@@ -379,7 +521,7 @@ public final class FrameRenderer: @unchecked Sendable {
         return image
     }
 
-    private func curve(_ image: CIImage, _ curves: ToneCurves) -> CIImage {
+    func curve(_ image: CIImage, _ curves: ToneCurves) -> CIImage {
         let f = CIFilter.colorCurves()
         f.inputImage = image; f.colorSpace = ColorSpaces.srgb; f.curvesDomain = CIVector(x: 0, y: 1)
         f.curvesData = curves.table().flatMap { [$0.x, $0.y, $0.z] }.withUnsafeBufferPointer { Data(buffer: $0) }
@@ -459,7 +601,8 @@ public final class FrameRenderer: @unchecked Sendable {
         let a = clip.value(.opacity, atLocal: local) * AnimationMath.layer(clip, local: local, fps: plan.project.fps).alpha
         guard a > 0.001 else { return below }
         let canvas = CGRect(origin: .zero, size: size)
-        let top = stylize(below, clip, plan, frame, size).cropped(to: canvas)
+        let graded = gradeLayer(stylize(below,clip,plan,frame,size),clip,plan,frame,size)
+        let top = regionPass(graded,clip,plan,frame,size).cropped(to:canvas)
         return (a < 0.999 ? fade(top, a) : top).composited(over: below)
     }
 

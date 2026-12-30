@@ -100,7 +100,7 @@ public enum TitlePresets {
                     spec: TitleSpec(presetID: id, anchorX: x, anchorY: y, isRoll: roll, elements: elements))
     }
 
-    public static let all: [TitlePreset] = opening + months + headings + lowerThirds + captions + numbers + handmade + endings
+    public static let all: [TitlePreset] = headings + lowerThirds + captions + numbers + handmade + endings + opening + months
 
     public static func preset(_ id: String) -> TitlePreset? { index[id] }
     private static let index = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })

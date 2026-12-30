@@ -19,6 +19,7 @@ final class TitleRenderer: @unchecked Sendable {
         var angle: CGFloat = 0
         var index: Int
         var line: Int
+        var source:SourceGlyph?
     }
 
     final class Layout {
@@ -27,9 +28,10 @@ final class TitleRenderer: @unchecked Sendable {
         var lineRects: [CGRect] = []
         var size: CGFloat = 0
         var count = 1
+        var spelling:Spelling?
     }
 
-    private struct LayoutKey: Hashable { let text: String, font: String, size: Double, tracking: Double, spacing: Double, limit: Double, vertical: Bool, align: TitleElement.Align }
+    private struct LayoutKey: Hashable { let text: String, font: String, size: Double, tracking: Double, spacing: Double, limit: Double, vertical: Bool, align: TitleElement.Align, rich:Bool, spans:[TypeSpan]? }
     private let lock = NSLock()
     private var layouts: [LayoutKey: Layout] = [:]
     private var fonts: [String: CTFont] = [:]
@@ -52,7 +54,7 @@ final class TitleRenderer: @unchecked Sendable {
 
     func layout(_ text: String, _ e: TitleElement, size: Double, limit: Double, extraTracking: Double = 0) -> Layout {
         lock.lock(); defer { lock.unlock() }
-        let key = LayoutKey(text: text, font: e.font, size: size, tracking: e.tracking + extraTracking, spacing: e.lineSpacing, limit: limit, vertical: e.isVertical, align: e.align)
+        let key = LayoutKey(text: text, font: e.font, size: size, tracking: e.tracking + extraTracking, spacing: e.lineSpacing, limit: limit, vertical: e.isVertical, align: e.align,rich:e.letterEffects != nil,spans:e.typography)
         if let l = layouts[key] { return l }
         var body = text, scale = 1.0
         var result = compose(body, e, size, key.tracking)
@@ -79,15 +81,29 @@ final class TitleRenderer: @unchecked Sendable {
         let lines = text.components(separatedBy: "\n")
         let pitch = size * (1 + e.lineSpacing)
         var index = 0
+        if e.letterEffects != nil || e.typography != nil { out.spelling = Spelling(lines:lines,spans:e.typeSpans) }
         if e.isVertical { verticalLines(lines, f, e, size, tracking, pitch, into: out); return out }
 
         var widths: [CGFloat] = []
         var rows: [[Glyph]] = []
         for (row, line) in lines.enumerated() {
-            let attributed = NSAttributedString(string: line, attributes: [
+            let attributed = NSMutableAttributedString(string: line, attributes: [
                 NSAttributedString.Key(kCTFontAttributeName as String): f,
                 NSAttributedString.Key(kCTKernAttributeName as String): tracking * size,
             ])
+            if let spans = e.typography,let table = out.spelling?.addresses[row] {
+                var i = 0
+                while i < table.count {
+                    let start = i,span = table[i].span
+                    i += 1
+                    while i < table.count,table[i].span == span { i += 1 }
+                    if let span,spans.indices.contains(span) {
+                        let s = spans[span]
+                        let face = font(s.font.isEmpty ? e.font:s.font,size*s.size)
+                        attributed.addAttribute(NSAttributedString.Key(kCTFontAttributeName as String),value:face,range:NSRange(location:start,length:i-start))
+                    }
+                }
+            }
             let ct = CTLineCreateWithAttributedString(attributed)
             let width = max(0, CTLineGetTypographicBounds(ct, nil, nil, nil) - tracking * size)
             widths.append(width)
@@ -98,12 +114,22 @@ final class TitleRenderer: @unchecked Sendable {
                 CTRunGetGlyphs(run, CFRange(), &ids); CTRunGetPositions(run, CFRange(), &at); CTRunGetAdvances(run, CFRange(), &adv)
                 let rf = (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName as String] as! CTFont
                 let isColor = CTFontGetSymbolicTraits(rf).contains(.traitColorGlyphs)
+                var offsets = [CFIndex]()
+                if out.spelling != nil {
+                    offsets = [CFIndex](repeating:0,count:n)
+                    CTRunGetStringIndices(run,CFRange(),&offsets)
+                }
                 for k in 0..<n {
                     let path = isColor ? nil : CTFontCreatePathForGlyph(rf, ids[k], nil)
                     if path == nil, !isColor { index += 1; continue }  // 空白
                     let w = adv[k].width - tracking * size
-                    list.append(Glyph(path: path, emoji: isColor ? (rf, ids[k]) : nil, origin: at[k],
-                                      center: CGPoint(x: at[k].x + w / 2, y: size * 0.36), index: index, line: row))
+                    let address = out.spelling?.at(row,offsets[k])
+                    let span = address?.span.flatMap { e.typography?[$0] }
+                    let shift = (span?.baseline ?? 0)*size
+                    var origin = at[k];origin.y += shift
+                    let middle = CGPoint(x:at[k].x+w/2,y:(span == nil ? size : CTFontGetSize(rf))*0.36+shift)
+                    list.append(Glyph(path:path,emoji:isColor ? (rf,ids[k]):nil,origin:origin,
+                                      center:middle,index:index,line:row,source:address.map { SourceGlyph(address:$0,font:rf,glyph:ids[k]) }))
                     index += 1
                 }
             }
@@ -139,9 +165,14 @@ final class TitleRenderer: @unchecked Sendable {
         var index = 0
         for (column, line) in lines.enumerated() {
             let cx = total / 2 - Double(column) * pitch
+            var utf16 = 0
             for (row, ch) in line.enumerated() {
+                let address = out.spelling?.at(column,utf16)
+                utf16 += String(ch).utf16.count
+                let span = address?.span.flatMap { e.typography?[$0] }
+                let face = span.map { font($0.font.isEmpty ? e.font:$0.font,size*$0.size) } ?? f
                 let cy = height / 2 - size / 2 - Double(row) * step
-                let ct = CTLineCreateWithAttributedString(NSAttributedString(string: String(ch), attributes: [NSAttributedString.Key(kCTFontAttributeName as String): f]))
+                let ct = CTLineCreateWithAttributedString(NSAttributedString(string: String(ch), attributes: [NSAttributedString.Key(kCTFontAttributeName as String): face]))
                 for run in CTLineGetGlyphRuns(ct) as! [CTRun] {
                     var id: CGGlyph = 0
                     guard CTRunGetGlyphCount(run) > 0 else { continue }
@@ -150,11 +181,11 @@ final class TitleRenderer: @unchecked Sendable {
                     let isColor = CTFontGetSymbolicTraits(rf).contains(.traitColorGlyphs)
                     guard let path = CTFontCreatePathForGlyph(rf, id, nil) ?? (isColor ? CGPath(rect: .zero, transform: nil) : nil) else { continue }
                     let w = CTLineGetTypographicBounds(ct, nil, nil, nil)
-                    var ox = cx - w / 2, oy = cy - size * 0.38
+                    var ox = cx - w / 2, oy = cy - size * (span?.size ?? 1) * 0.38 + (span?.baseline ?? 0)*size
                     if corner.contains(ch) { ox += size * 0.55; oy += size * 0.55 }
                     if small.contains(ch) { ox += size * 0.1; oy += size * 0.1 }
                     out.glyphs.append(Glyph(path: isColor ? nil : path, emoji: isColor ? (rf, id) : nil, origin: CGPoint(x: ox, y: oy), center: CGPoint(x: cx, y: cy),
-                                            angle: turned.contains(ch) ? -.pi / 2 : 0, index: index, line: column))
+                                            angle: turned.contains(ch) ? -.pi / 2 : 0, index:index,line:column,source:address.map { SourceGlyph(address:$0,font:rf,glyph:id) }))
                 }
                 index += 1
             }
@@ -167,10 +198,10 @@ final class TitleRenderer: @unchecked Sendable {
     // MARK: 描画
 
     /// placement はクリップ側の位置・拡大・回転（文字をぼけさせないため、描く時点で反映する）
-    func image(_ spec: TitleSpec, size: CGSize, time: Double, duration: Double, placement: Transform2D = Transform2D()) -> CIImage? {
+    func image(_ spec: TitleSpec, size: CGSize, time: Double, duration: Double, placement: Transform2D = Transform2D(), letters:TextOnPath? = nil,clock:LetterClock? = nil) -> CIImage? {
         let unit = min(size.width, size.height)
         let states = spec.elements.map { state($0, time: time, duration: duration) }
-        let isStill = !spec.isRoll && states.allSatisfy(\.isRest) && !spec.elements.contains { $0.countTo != nil && time - $0.delay < $0.countDuration }
+        let isStill = letters == nil && !spec.isRoll && states.allSatisfy(\.isRest) && !spec.elements.contains { $0.letterEffects != nil || $0.countTo != nil && time - $0.delay < $0.countDuration }
         let key = "\(spec.hashValue)|\(Int(size.width))x\(Int(size.height))|\(placement.hashValue)" as NSString
         if isStill, let hit = still.object(forKey: key) { return hit.image }
 
@@ -196,7 +227,7 @@ final class TitleRenderer: @unchecked Sendable {
         if spec.isRoll { roll = rollOffset(spec, size: size, unit: unit, time: time, duration: duration) }
         for (e, s) in zip(spec.elements, states) where s.alpha > 0.001 {
             if s.blur > 0.0005 { flush() }
-            pending.append { [self] ctx in draw(e, s, ctx, unit: unit, canvas: size, time: time, duration: duration, roll: roll, scale: placement.scale) }
+            pending.append { [self] ctx in draw(e, s, ctx, unit: unit, canvas: size, time: time, duration: duration, roll: roll, scale: placement.scale, letters:letters,clock:clock ?? LetterClock(time:time,duration:duration)) }
             if s.blur > 0.0005 { flush(blur: s.blur * placement.scale) }
         }
         flush()
@@ -282,7 +313,7 @@ final class TitleRenderer: @unchecked Sendable {
         return begin + (end - begin) * (time / max(0.1, duration * 0.9)).clamped(to: 0...1)
     }
 
-    private func draw(_ e: TitleElement, _ s: AnimState, _ ctx: CGContext, unit: CGFloat, canvas: CGSize, time: Double, duration: Double, roll: Double, scale: Double) {
+    private func draw(_ e: TitleElement, _ s: AnimState, _ ctx: CGContext, unit: CGFloat, canvas: CGSize, time: Double, duration: Double, roll: Double, scale: Double, letters:TextOnPath?,clock:LetterClock) {
         ctx.translateBy(x: (e.dx + s.dx) * unit, y: -(e.dy + s.dy) * unit + roll)
         ctx.setAlpha(e.opacity * s.alpha)
         if e.kind != .text { shape(e, s, ctx, unit: unit, scale: scale); return }
@@ -320,21 +351,24 @@ final class TitleRenderer: @unchecked Sendable {
         }
 
         let states = l.glyphs.map { glyphState(e, $0, count: l.count, time: time) }
-        let uniform = states.allSatisfy { $0.alpha == 1 && $0.rise == 0 }
+        let rich = l.spelling != nil
+        let uniform = !rich && states.allSatisfy { $0.alpha == 1 && $0.rise == 0 }
         let masked = e.animIn?.type == "charMask" && states.contains { $0.rise > 0 }
         func transform(_ g: Glyph, _ st: AnimState) -> CGAffineTransform {
-            var m = CGAffineTransform(translationX: g.center.x + st.dx * l.size, y: g.center.y - st.dy * l.size - st.rise * l.size * 1.15)
-            m = m.rotated(by: g.angle - st.rotation * .pi / 180).scaledBy(x: st.scale, y: st.scale)
+            let (center,turn) = letters?.map(g.center,bounds:l.bounds) ?? (g.center,0)
+            var m = CGAffineTransform(translationX: center.x + st.dx * l.size, y: center.y - st.dy * l.size - st.rise * l.size * 1.15)
+            m = m.rotated(by: g.angle + turn - st.rotation * .pi / 180).scaledBy(x: st.scale, y: st.scale)
             return m.translatedBy(x: g.origin.x - g.center.x, y: g.origin.y - g.center.y)
         }
         // 明るい空や雪の上でも白い文字が溶けないよう、暗い影には輪郭に沿った細い影を重ねる
+        var brush = e
         let isCrisp = hasShadow && e.plate == nil && e.color.a >= 1 && max(e.shadowColor.r, e.shadowColor.g, e.shadowColor.b) < 0.2 && min(e.color.r, e.color.g) > 0.5
         func paint(_ path: CGPath, shadowed: Bool) {
             guard isCrisp, shadowed else { return fill(path, shadowed: shadowed) }
             ctx.saveGState(); ctx.beginTransparencyLayer(auxiliaryInfo: nil)
             ctx.saveGState()
             ctx.setShadow(offset: CGSize(width: 0, height: -0.012 * l.size * scale), blur: 0.075 * l.size * scale, color: e.shadowColor.with(alpha: min(0.75, e.shadowColor.a * 1.35)).cgColor)
-            ctx.setFillColor(e.color.cgColor); ctx.addPath(path); ctx.fillPath(); ctx.restoreGState()
+            ctx.setFillColor(brush.color.cgColor); ctx.addPath(path); ctx.fillPath(); ctx.restoreGState()
             fill(path, shadowed: true)
             ctx.endTransparencyLayer(); ctx.restoreGState()
         }
@@ -342,29 +376,46 @@ final class TitleRenderer: @unchecked Sendable {
             ctx.setLineJoin(.round); ctx.setLineCap(.round)
             var first = shadowed && e.plate == nil
             // 外側の縁から順に重ねる
-            for stroke in e.strokes where stroke.width > 0 {
+            for stroke in brush.strokes where stroke.width > 0 {
                 ctx.saveGState(); shadow(first); first = false
                 ctx.setStrokeColor(stroke.color.cgColor); ctx.setLineWidth(stroke.width * l.size)
                 ctx.addPath(path); ctx.strokePath(); ctx.restoreGState()
             }
-            guard e.color.a > 0 else { return }
+            guard brush.color.a > 0 else { return }
             ctx.saveGState(); shadow(first)
-            if let second = e.color2 {
+            if let second = brush.color2 {
                 ctx.beginTransparencyLayer(auxiliaryInfo: nil)
                 ctx.addPath(path); ctx.clip()
-                let g = CGGradient(colorsSpace: ColorSpaces.srgb, colors: [e.color.cgColor, second.cgColor] as CFArray, locations: [0, 1])!
+                let g = CGGradient(colorsSpace: ColorSpaces.srgb, colors: [brush.color.cgColor, second.cgColor] as CFArray, locations: [0, 1])!
                 ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: l.bounds.maxY - l.size * 0.05), end: CGPoint(x: 0, y: l.bounds.minY + l.size * 0.12), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
                 ctx.endTransparencyLayer()
-            } else { ctx.setFillColor(e.color.cgColor); ctx.addPath(path); ctx.fillPath() }
+            } else { ctx.setFillColor(brush.color.cgColor); ctx.addPath(path); ctx.fillPath() }
             ctx.restoreGState()
         }
-        func emoji(_ g: Glyph, _ st: AnimState) {
+        func emoji(_ g: Glyph, _ st: AnimState,_ projected:CGAffineTransform? = nil) {
             guard let em = g.emoji else { return }
-            ctx.saveGState(); ctx.concatenate(transform(g, st))
+            ctx.saveGState(); ctx.concatenate(projected ?? transform(g, st))
             var id = em.glyph, at = CGPoint.zero
             CTFontDrawGlyphs(em.font, &id, &at, 1, ctx); ctx.restoreGState()
         }
-        if uniform {
+        if rich {
+            let moves = glyphTransforms(e,layout:l,clock:clock,letters:letters)
+            for move in moves {
+                let g = l.glyphs[move.index],st = states[move.index]
+                let alpha = e.opacity*s.alpha*st.alpha*move.opacity
+                guard alpha > 0.002 else { continue }
+                let value = transform(g,st)
+                brush = e
+                if let color = move.color { brush.color = color;brush.color2 = nil }
+                if let stroke = move.stroke { brush.strokes.insert(stroke,at:0) }
+                ctx.saveGState()
+                if masked { ctx.clip(to:l.lineRects[g.line].insetBy(dx:-l.size*0.4,dy:-l.size*0.03)) }
+                ctx.setAlpha(min(1,alpha))
+                if let path = move.path(g,transform:value) { paint(path,shadowed:true) }
+                if g.emoji != nil { emoji(g,st,move.affine(value)) }
+                ctx.restoreGState()
+            }
+        } else if uniform {
             // 重なりで縁が欠けないよう、全文字をまとめて縁→塗りの順に描く
             let all = CGMutablePath()
             for (g, st) in zip(l.glyphs, states) { if let p = g.path { all.addPath(p, transform: transform(g, st)) } }

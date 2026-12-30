@@ -32,12 +32,20 @@ public enum Geometry {
         case .media, .placeholder:
             var w = clip.cell.w, h = clip.cell.h
             if clip.fit == .fit, let m = project.mediaItem(for: clip), m.width > 0, m.height > 0 {
-                let mw = Double(m.width) * max(0.02, 1 - clip.crop.left - clip.crop.right), mh = Double(m.height) * max(0.02, 1 - clip.crop.top - clip.crop.bottom)
+                let mw = Double(m.displaySize.width) * max(0.02, 1 - clip.crop.left - clip.crop.right), mh = Double(m.displaySize.height) * max(0.02, 1 - clip.crop.top - clip.crop.bottom)
                 let k = min(w * size.width / mw, h * size.height / mh)
                 w = mw * k / size.width; h = mh * k / size.height
             }
             return ClipBox(center: CGPoint(x: clip.cell.x + clip.cell.w / 2 + v(.x), y: clip.cell.y + clip.cell.h / 2 + v(.y)), size: CGSize(width: w * scale, height: h * scale), rotation: v(.rotation))
-        case .background, .overlay:
+        case .graphic(let g):
+            let short = min(size.width, size.height) * scale
+            return ClipBox(center: CGPoint(x: 0.5 + v(.x), y: 0.5 + v(.y)), size: CGSize(width: g.width * short / size.width, height: g.height * short / size.height),
+                           rotation: v(.rotation) + clip.designTime(local, fps: project.fps)*g.spin)
+        case .scene(let scene):
+            let radius = scene.models.map { max(abs($0.x), abs($0.y), abs($0.z)) + $0.scale }.max() ?? 1
+            let side = min(size.width, size.height) * scale * radius / (max(1.1, v(.distance)) * tan(scene.fieldOfView * .pi/360))
+            return ClipBox(center: CGPoint(x: 0.5 + v(.x), y: 0.5 + v(.y)), size: CGSize(width: side / size.width, height: side / size.height), rotation: v(.rotation))
+        case .background, .overlay, .sequence:
             return ClipBox(center: CGPoint(x: 0.5 + v(.x), y: 0.5 + v(.y)), size: CGSize(width: scale, height: scale), rotation: v(.rotation))
         case .adjustment: return nil
         }

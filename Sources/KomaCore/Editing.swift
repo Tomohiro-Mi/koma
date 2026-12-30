@@ -83,28 +83,14 @@ public extension Project {
         let mainID = tracks[m].id
         body(&self)
         sortClips()
-        guard isMagnetic, let m = trackIndex(mainID) else { relocateOverlaps(); return }
+        guard isMagnetic, let m = trackIndex(mainID),!tracks[m].isLocked else { relocateOverlaps(); return }
 
         var cursor = 0
         for i in tracks[m].clips.indices {
             tracks[m].clips[i].start = cursor
             cursor += tracks[m].clips[i].duration
         }
-        let after = Dictionary(tracks[m].clips.map { ($0.id, $0.start) }, uniquingKeysWith: { a, _ in a })
-        /// 元の位置で下にあったクリップの動きに合わせた、新しい位置
-        func follow(_ frame: Int) -> Int? {
-            guard let k = before.firstIndex(where: { $0.start <= frame && frame < $0.end }) else { return nil }
-            if let moved = after[before[k].id] { return max(0, frame + moved - before[k].start) }
-            if let next = before[(k + 1)...].first(where: { after[$0.id] != nil }) { return after[next.id] }
-            return max(0, min(frame, cursor))
-        }
-        for t in tracks.indices where t != m {
-            for c in tracks[t].clips.indices where tracks[t].clips[c].audio.role != .music || tracks[t].kind == .video {
-                if let f = follow(tracks[t].clips[c].start) { tracks[t].clips[c].start = f }
-            }
-        }
-        // 拍は BGM に付いているので動かさない
-        for i in markers.indices where markers[i].kind != .beat { if let f = follow(markers[i].frame) { markers[i].frame = f } }
+        followStory(before,main:m,end:cursor)
         relocateOverlaps()
     }
 
@@ -146,7 +132,7 @@ public extension Project {
             if let item = mediaItem(for: clip), item.kind == .audio { return .audio }
             return .video
         }()
-        if target == mainIndex, kind == .video, isMagnetic {
+        if target == mainIndex, kind == .video, isMagnetic,mainTrack?.isLocked != true {
             insertInMain([clip], at: clip.start)
             return clip.id
         }
@@ -158,7 +144,7 @@ public extension Project {
 
     /// メイントラックのいちばん近い境目へ差し込む
     mutating func insertInMain(_ clips: [Clip], at frame: Int) {
-        guard mainIndex != nil else { return }
+        guard let mainIndex,!tracks[mainIndex].isLocked else { return }
         editingMain { p in
             let m = p.mainIndex!
             let existing = p.tracks[m].clips
@@ -187,12 +173,27 @@ public extension Project {
         guard let l = locate(id) else { return nil }
         let clip = tracks[l.track].clips[l.clip]
         guard frame > clip.start, frame < clip.end, !tracks[l.track].isLocked else { return nil }
+        let (a,b) = Self.splitPair(clip,at:frame,fps:fps)
+        tracks[l.track].clips.replaceSubrange(l.clip...l.clip, with: [a, b])
+        return b.id
+    }
+
+    /// Callers already know the containing clip. Share the same trimming logic
+    /// when splitting many disjoint source ranges in a single pass.
+    internal static func splitPair(_ clip:Clip,at frame:Int,fps:FrameRate) -> (Clip,Clip) {
+        precondition(clip.start < frame && frame < clip.end)
         let local = frame - clip.start
         var a = clip, b = clip
-        b.id = UUID()
+        b.id = UUID(); b.layerFamily = clip.layerKey
+        if clip.scene != nil || clip.title?.elements.contains(where:{ $0.letterEffects != nil }) == true || clip.graphic != nil || clip.composite != nil || clip.gradeGraph != nil { b.designOffset = clip.designTime(Double(local), fps: fps) }
+        if clip.audio.routing != nil {
+            a.audio.patch.tail = nil
+            b.audio.patch.head = nil
+        }
         a.duration = local
         b.start = frame
         b.duration = clip.duration - local
+        a.adjustAttachment(from:clip,by:0);b.adjustAttachment(from:clip,by:local)
         let cut = clip.sourceTime(atLocal: Double(local), fps: fps)
         if clip.isReversed {
             a.sourceStart = cut
@@ -200,34 +201,21 @@ public extension Project {
         } else {
             b.sourceStart = cut
         }
-        if clip.speedCurve != .constant {
-            // 可変速は両側の平均速度に置き換える
-            let total = clip.sourceLength(fps: fps)
-            let first = abs(cut - (clip.isReversed ? clip.sourceStart + total : clip.sourceStart))
-            a.speed = max(0.05, first / seconds(a.duration)); b.speed = max(0.05, (total - first) / seconds(b.duration))
-            a.speedCurve = .constant; b.speedCurve = .constant
+        if clip.hasTimeCurve {
+            a.sliceTime(from:clip,first:0,limit:local,fps:fps)
+            b.sliceTime(from:clip,first:local,limit:clip.duration,fps:fps)
         }
         b.transition = nil
         b.animIn = nil; a.animOut = nil
         a.audio.fadeOut = 0; b.audio.fadeIn = 0
         for i in clip.effects.indices {
             guard let keys = clip.effects[i].keyframes, !keys.isEmpty else { continue }
-            let mid = clip.effects[i].amount(atLocal: Double(local))
-            a.effects[i].keyframes = Self.before(keys, local, mid); b.effects[i].keyframes = Self.after(keys, local, mid)
+            (a.effects[i].keyframes, b.effects[i].keyframes) = KeyframeMath.split(keys, at: local)
         }
         for (key, keys) in clip.keyframes {
-            guard let property = AnimProperty(rawValue: key) else { continue }
-            let mid = clip.value(property, atLocal: Double(local))
-            a.keyframes[key] = Self.before(keys, local, mid); b.keyframes[key] = Self.after(keys, local, mid)
+            (a.keyframes[key], b.keyframes[key]) = KeyframeMath.split(keys, at: local)
         }
-        tracks[l.track].clips.replaceSubrange(l.clip...l.clip, with: [a, b])
-        return b.id
-    }
-    private static func before(_ keys: [Keyframe], _ local: Int, _ mid: Double) -> [Keyframe] {
-        keys.filter { $0.time < local } + [Keyframe(time: local, value: mid, easing: .linear)]
-    }
-    private static func after(_ keys: [Keyframe], _ local: Int, _ mid: Double) -> [Keyframe] {
-        [Keyframe(time: 0, value: mid, easing: .linear)] + keys.filter { $0.time > local }.map { Keyframe(time: $0.time - local, value: $0.value, easing: $0.easing) }
+        return (a,b)
     }
 
     /// frame で映っているコマを止めた、静止のクリップを差し込む。続きはその後ろへずれる。
@@ -243,7 +231,7 @@ public extension Project {
         // 逆再生では、境目の時刻の1つ前のコマが映っている
         still.sourceStart = max(0, clip.sourceTime(atLocal: local, fps: fps) - (clip.isReversed ? 0.002 : 0))
         still.isReversed = false; still.isSmooth = false
-        still.speed = 1; still.speedCurve = .constant
+        still.speed = 1; still.speedCurve = .constant;still.timeMap = nil
         still.duration = max(1, frames(seconds))
         for p in AnimProperty.allCases where clip.hasKeyframes(p) {
             let v = clip.value(p, atLocal: local)
@@ -292,14 +280,16 @@ public extension Project {
             var low = free ? Int.min / 4 : (l.clip > 0 ? clips[l.clip - 1].end : 0)
             if timed, let item {
                 let room = clip.isReversed ? item.duration - clip.sourceStart - clip.sourceLength(fps: fps) : clip.sourceStart
-                low = max(low, clip.start - Int((max(0, room) / perFrame + 1e-6).rounded(.down)))
+                let handle = clip.hasTimeCurve ? clip.timeHandle(leading:true,mediaDuration:item.duration,fps:fps) : Int(min(1e10,max(0,room)/perFrame+1e-6))
+                low = max(low,clip.start-handle)
             }
             return min(low, clip.end - 1)...(clip.end - 1)
         case .trailing:
             var high = free ? Int.max / 4 : (l.clip + 1 < clips.count ? clips[l.clip + 1].start : Int.max / 4)
             if timed, let item {
                 let room = clip.isReversed ? clip.sourceStart : item.duration - clip.sourceStart - clip.sourceLength(fps: fps)
-                high = min(high, clip.end + Int((max(0, room) / perFrame + 1e-6).rounded(.down)))
+                let handle = clip.hasTimeCurve ? clip.timeHandle(leading:false,mediaDuration:item.duration,fps:fps) : Int(min(1e10,max(0,room)/perFrame+1e-6))
+                high = min(high,clip.end+handle)
             }
             return (clip.start + 1)...max(high, clip.start + 1)
         }
@@ -308,7 +298,8 @@ public extension Project {
     mutating func trim(_ id: UUID, edge: TrimEdge, to frame: Int) {
         guard let l = locate(id), !tracks[l.track].isLocked else { return }
         let target = frame.clamped(to: trimLimits(id, edge: edge))
-        let apply: (inout Clip, Int) -> Void = { clip, fps in
+        let apply: (inout Clip, FrameRate) -> Void = { clip, fps in
+            let original = clip
             let perFrame = clip.sourceRate / Double(fps)
             switch edge {
             case .leading:
@@ -316,12 +307,15 @@ public extension Project {
                 if !clip.isReversed { clip.sourceStart = max(0, clip.sourceStart + Double(delta) * perFrame) }
                 clip.start = target
                 clip.duration -= delta
-                clip.mapKeyframes { $0.map { Keyframe(time: $0.time - delta, value: $0.value, easing: $0.easing) } }
+                if clip.scene != nil || clip.title?.elements.contains(where:{ $0.letterEffects != nil }) == true || clip.graphic != nil || clip.composite != nil || clip.gradeGraph != nil { clip.designOffset = clip.designTime(Double(delta), fps: fps) }
+                clip.mapKeyframes { $0.map { var k = $0; k.time -= delta; return k } }
             case .trailing:
                 let delta = target - clip.end
                 if clip.isReversed { clip.sourceStart = max(0, clip.sourceStart - Double(delta) * perFrame) }
                 clip.duration += delta
             }
+            clip.adjustAttachment(from:original,by:clip.start-original.start)
+            clip.sliceTime(from:original,first:clip.start-original.start,limit:clip.end-original.start,fps:fps)
         }
         let fps = fps
         if l.track == mainIndex, isMagnetic {
@@ -358,6 +352,7 @@ public extension Project {
         let body: (inout Project) -> Void = { p in
             p.update(id) { c in
                 let length = c.sourceLength(fps: fps)
+                guard length > 1e-9 else { return }
                 c.speed = s
                 c.duration = max(1, Int((length / s * Double(fps) + 1e-6).rounded(.down)))
             }
@@ -474,9 +469,13 @@ public extension Project {
         var created: Set<UUID> = []
         var groups: [UUID: UUID] = [:]
         var mainClips: [Clip] = []
+        var links:[UUID:UUID] = [:]
+        for item in items { links[item.clip.layerKey] = UUID() }
         for item in items.sorted(by: { $0.clip.start < $1.clip.start }) {
             var c = item.clip
-            c.id = UUID()
+            let original = c.layerKey
+            c.remapLayerKeys { links[$0] ?? $0 }
+            c.id = item.clip.layerFamily == nil ? (links[original] ?? UUID()) : UUID()
             c.start = max(0, frame + c.start - base)
             if let g = c.groupID { groups[g] = groups[g] ?? UUID(); c.groupID = groups[g] }
             created.insert(c.id)
@@ -496,6 +495,7 @@ public extension Project {
         audio.sourceStart = clip.sourceStart
         audio.speed = clip.speed
         audio.speedCurve = clip.speedCurve
+        audio.timeMap = clip.timeMap;audio.isReversed = clip.isReversed
         audio.audio = clip.audio
         let t = freeTrack(.audio, for: clip.range) ?? addTrack(.audio)
         tracks[t].clips.append(audio)
@@ -506,7 +506,7 @@ public extension Project {
 
     /// 指定した素材区間（秒）だけを残す。無音カットに使う。
     mutating func keepSourceRanges(_ id: UUID, _ ranges: [ClosedRange<Double>]) {
-        guard let clip = clip(id), !clip.isReversed, !clip.isFrozen, clip.speedCurve == .constant, !ranges.isEmpty else { return }
+        guard let clip = clip(id), !clip.isReversed, !clip.isFrozen, !clip.hasTimeCurve, !ranges.isEmpty else { return }
         let begin = clip.sourceStart, end = clip.sourceStart + clip.sourceLength(fps: fps)
         var pieces: [Clip] = []
         var cursor = clip.start
@@ -539,11 +539,21 @@ public extension Project {
             c.content = .media(item.id)
             c.name = item.name
             c.colorMatch = nil // 前の絵から求めたものなので引き継がない
-            c.sourceStart = 0
+            c.takes = nil; c.reframe = nil; c.sourceStart = 0
             c.isReversed = false
             c.isFrozen = false
             c.stabilization = nil
             c.audio.level = nil
+            if item.kind == .photo { c.timeMap = nil;c.speedCurve = .constant }
+            if let original = c.timeMap,original.span > item.duration,item.duration > 0 {
+                let keys = original.editableKeys().map { k -> TimeMap.Knot in
+                    var scaled = k;scaled.source = k.source/original.span*item.duration;return scaled
+                }
+                if var fitted = try? TimeMap(keys) {
+                    fitted.reverseSound = original.reverseSound;fitted.exclusiveOut = original.exclusiveOut
+                    c.timeMap = fitted;c.speed = fitted.span*Double(fps)/Double(c.duration)
+                }
+            }
             if item.hasUseRange, item.kind == .video {
                 // 下見で選んだ範囲があれば、その中から取る
                 let r = item.useRange, need = c.sourceLength(fps: fps)
@@ -565,7 +575,7 @@ public extension Project {
         }
     }
 
-    mutating func setFPS(_ fps: Int) {
+    mutating func setFPS(_ fps: FrameRate) {
         let ratio = Double(fps) / Double(settings.fps)
         guard ratio != 1 else { return }
         func scale(_ f: Int) -> Int { Int((Double(f) * ratio).rounded()) }
@@ -578,10 +588,14 @@ public extension Project {
                 tracks[t].clips[c].audio.fadeIn = scale(clip.audio.fadeIn)
                 tracks[t].clips[c].audio.fadeOut = scale(clip.audio.fadeOut)
                 if let tr = clip.transition { tracks[t].clips[c].transition?.duration = max(2, scale(tr.duration)) }
-                tracks[t].clips[c].mapKeyframes { $0.map { Keyframe(time: scale($0.time), value: $0.value, easing: $0.easing) } }
+                tracks[t].clips[c].mapKeyframes { $0.map { var k = $0; k.time = scale(k.time); return k } }
             }
         }
         for i in markers.indices { markers[i].frame = scale(markers[i].frame) }
+        if let origin = settings.timecodeOffset {
+            // 開始タイムコードは「時:分:秒」の表示を保つ
+            settings.timecodeOffset = origin / settings.fps * fps.base + (origin % settings.fps) * fps.base / settings.fps.base
+        }
         settings.fps = fps
     }
 

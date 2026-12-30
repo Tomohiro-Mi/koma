@@ -232,6 +232,8 @@ extension NSSavePanel {
     @MainActor func askAll() -> [URL] {
         #if DEBUG
         if !TestDriver.answers.isEmpty { return [TestDriver.answers.removeFirst()] }
+        // 自動操作中に予定外のモーダルパネルがユーザーの画面を占有しないようにする。
+        if TestDriver.shared != nil { return [] }
         #endif
         guard runModal() == .OK else { return [] }
         return (self as? NSOpenPanel)?.urls ?? url.map { [$0] } ?? []

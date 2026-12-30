@@ -30,7 +30,13 @@ struct ClipTiming: Sendable {
     let map: SourceMap
     let spans: [Span]
     func file(at frame: Double) -> Double? {
-        guard let s = spans.first(where: { frame < Double($0.to) }) ?? spans.last else { return nil }
+        guard !spans.isEmpty else { return nil }
+        var lo = 0,hi = spans.count-1
+        while lo < hi {
+            let j = (lo+hi)/2
+            if frame < Double(spans[j].to) { hi = j } else { lo = j+1 }
+        }
+        let s = spans[lo]
         return s.a + (s.b - s.a) * ((frame - Double(s.from)) / Double(max(1, s.to - s.from))).clamped(to: 0...1)
     }
 }
@@ -39,12 +45,12 @@ public enum Refiner {
     enum Need: Hashable {
         case smooth(path: String, name: String, base: String, range: ClosedRange<Double>, steps: Int, limit: Int)
         case motion(path: String, name: String, range: ClosedRange<Double>)
-        case voice(path: String, name: String, range: ClosedRange<Double>, care: VoiceCare)
+        case voice(path: String, name: String, range: ClosedRange<Double>, care: VoiceCare, stream:Int)
         var id: String {
             switch self {
             case .smooth(_, _, let base, let r, let n, let limit): Smoother.key(base, r, n, limit)
             case .motion(let path, _, let r): "motion:\(path)#\(r)"
-            case .voice(let path, _, let r, let care): VoiceCleaner.key(path, r, care)
+            case .voice(let path, _, let r, let care, let stream): VoiceCleaner.key(path, r, care, stream:stream)
             }
         }
         var isReady: Bool {
@@ -65,7 +71,7 @@ public enum Refiner {
         var out: [Need] = []
         // すぐ済む音のほうを先に用意する
         if near == nil { for t in p.tracks { let w = t.kind == .video ? RenderPlan.windows(t) : []; for c in t.clips {
-            if let m = p.mediaItem(for: c), let v = CompositionBuilder.voice(c, m, t, w, p.fps) { out.append(.voice(path: m.path, name: m.name, range: v.range, care: v.care)) }
+            if let m = p.mediaItem(for: c), let v = CompositionBuilder.voice(c, m, t, w, p.fps) { out.append(.voice(path: m.path, name: m.name, range: v.range, care: v.care, stream:c.audio.patch.stream)) }
         } } }
         if !soundOnly {
         for t in p.videoTracks where !t.isHidden { let w = RenderPlan.windows(t); for c in t.clips where c.isEnabled {
@@ -100,9 +106,9 @@ public enum Refiner {
                     progress?("「\(name)」をなめらかにしています")
                     let url = try await Smoother.file(path, base, r, steps, limit) { progress?("「\(name)」をなめらかにしています \(Int($0 * 100))%") }
                     await AssetStore.shared.load(n.id, url: url)
-                case .voice(let path, let name, let r, let care):
+                case .voice(let path, let name, let r, let care, let stream):
                     progress?("「\(name)」の声を整えています")
-                    let url = try await VoiceCleaner.file(path, r, care) { progress?("「\(name)」の声を整えています \(Int($0 * 100))%") }
+                    let url = try await VoiceCleaner.file(path, r, care,stream:stream) { progress?("「\(name)」の声を整えています \(Int($0 * 100))%") }
                     await AssetStore.shared.load(n.id, url: url)
                 case .motion(let path, let name, let r):
                     progress?("「\(name)」の揺れを調べています")
@@ -118,18 +124,18 @@ public enum Refiner {
     /// 声を整えようとして、うまくいかなかったか
     public static func voiceFailed(_ c: Clip, _ p: Project) -> Bool {
         guard let m = p.mediaItem(for: c), let l = p.locate(c.id), let v = CompositionBuilder.voice(c, m, p.tracks[l.track], p.tracks[l.track].kind == .video ? RenderPlan.windows(p.tracks[l.track]) : [], p.fps) else { return false }
-        return isFailed(VoiceCleaner.key(m.path, v.range, v.care))
+        return isFailed(VoiceCleaner.key(m.path, v.range, v.care,stream:c.audio.patch.stream))
     }
 
     /// 揺れを調べる範囲。切り替えののりしろの分だけ前後に広げる。
-    static func motionRange(_ c: Clip, _ m: MediaItem, _ fps: Int) -> ClosedRange<Double>? {
+    static func motionRange(_ c: Clip, _ m: MediaItem, _ fps: FrameRate) -> ClosedRange<Double>? {
         guard let s = c.stabilization, s.strength > 0.001 else { return nil }
         let lo = max(0, min(s.from, c.sourceStart) - 1), hi = min(m.duration, max(s.to, c.sourceStart + c.sourceLength(fps: fps)) + 1)
         return hi > lo ? lo...hi : nil
     }
 
     /// 映っているコマの揺れを打ち消す。画像は素材そのままの向き。
-    static func stabilize(_ image: CIImage, _ c: Clip, _ m: MediaItem, _ fps: Int, _ timing: ClipTiming?, frame: Double) -> CIImage {
+    static func stabilize(_ image: CIImage, _ c: Clip, _ m: MediaItem, _ fps: FrameRate, _ timing: ClipTiming?, frame: Double) -> CIImage {
         guard let timing, let s = c.stabilization, let r = motionRange(c, m, fps), let u = timing.file(at: frame),
               let plan = MotionStore.shared.plan(m.path, r, s.strength) else { return image }
         let k = timing.map.correction(plan, file: u), e = image.extent
@@ -148,19 +154,43 @@ final class FrameSink {
     private let writer: AVAssetWriter, input: AVAssetWriterInput
     private var last = CMTime(value: -1, timescale: 600)
 
-    init(_ url: URL, size: CGSize, bitRate: Double) throws {
+    static func pool(_ size: CGSize, _ format: OSType) throws -> CVPixelBufferPool {
+        var p: CVPixelBufferPool?
+        CVPixelBufferPoolCreate(nil, nil, [
+            kCVPixelBufferPixelFormatTypeKey: format, kCVPixelBufferWidthKey: Int(size.width), kCVPixelBufferHeightKey: Int(size.height),
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any], kCVPixelBufferMetalCompatibilityKey: true,
+        ] as CFDictionary, &p)
+        guard let p else { throw CocoaError(.featureUnsupported) }
+        return p
+    }
+    static func buffer(_ p: CVPixelBufferPool) throws -> CVPixelBuffer {
+        var b: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, p, &b)
+        guard let b else { throw CocoaError(.featureUnsupported) }
+        return b
+    }
+
+    init(_ url: URL, size: CGSize, bitRate: Double, codec: AVVideoCodecType = .hevc, interval: Int = 15) throws {
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-        input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height), AVVideoColorPropertiesKey: Self.color,
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: Int(bitRate), AVVideoMaxKeyFrameIntervalKey: 15],
-        ])
+        var settings: [String:Any] = [AVVideoCodecKey:codec, AVVideoWidthKey:Int(size.width), AVVideoHeightKey:Int(size.height), AVVideoColorPropertiesKey:Self.color]
+        if codec == .h264 || codec == .hevc {
+            settings[AVVideoCompressionPropertiesKey] = [AVVideoAverageBitRateKey:Int(bitRate), AVVideoMaxKeyFrameIntervalKey:interval]
+        }
+        guard writer.canApply(outputSettings:settings,forMediaType:.video) else { throw CocoaError(.featureUnsupported) }
+        input = AVAssetWriterInput(mediaType:.video,outputSettings:settings)
+        guard writer.canAdd(input) else { throw CocoaError(.featureUnsupported) }
         writer.add(input)
         guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
         writer.startSession(atSourceTime: .zero)
     }
 
     func append(_ b: CVPixelBuffer, at seconds: Double) throws {
-        while !input.isReadyForMoreMediaData { if writer.status != .writing { throw writer.error ?? CocoaError(.fileWriteUnknown) }; usleep(800) }
+        let started = DispatchTime.now().uptimeNanoseconds
+        while !input.isReadyForMoreMediaData {
+            try Task.checkCancellation()
+            guard writer.status == .writing, DispatchTime.now().uptimeNanoseconds-started < 30_000_000_000 else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+            usleep(800)
+        }
         var at = CMTime(seconds: max(0, seconds), preferredTimescale: 90000)
         if at <= last { at = last + CMTime(value: 1, timescale: 90000) }
         var info = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: at, decodeTimeStamp: .invalid)
@@ -176,7 +206,7 @@ final class FrameSink {
         writer.endSession(atSourceTime: CMTime(seconds: duration, preferredTimescale: 90000))
         let done = DispatchSemaphore(value: 0)
         writer.finishWriting { done.signal() }
-        done.wait()
+        guard done.wait(timeout: .now()+90) == .success else { throw CocoaError(.fileWriteUnknown) }
         if writer.status != .completed { throw writer.error ?? CocoaError(.fileWriteUnknown) }
     }
     func cancel() { writer.cancelWriting() }
@@ -202,24 +232,9 @@ enum Smoother {
         return url
     }
 
-    private static func pool(_ size: CGSize, _ format: OSType) throws -> CVPixelBufferPool {
-        var p: CVPixelBufferPool?
-        CVPixelBufferPoolCreate(nil, nil, [
-            kCVPixelBufferPixelFormatTypeKey: format, kCVPixelBufferWidthKey: Int(size.width), kCVPixelBufferHeightKey: Int(size.height),
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any], kCVPixelBufferMetalCompatibilityKey: true,
-        ] as CFDictionary, &p)
-        guard let p else { throw CocoaError(.featureUnsupported) }
-        return p
-    }
-    private static func buffer(_ p: CVPixelBufferPool) throws -> CVPixelBuffer {
-        var b: CVPixelBuffer?
-        CVPixelBufferPoolCreatePixelBuffer(nil, p, &b)
-        guard let b else { throw CocoaError(.featureUnsupported) }
-        return b
-    }
 
     private static func make(_ e: AssetStore.Entry, _ track: AVAssetTrack, _ size: CGSize, _ r: ClosedRange<Double>, _ steps: Int, _ out: URL, _ progress: (Double) -> Void) async throws {
-        let wide = try pool(size, kCVPixelFormatType_64RGBAHalf), video = try pool(size, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        let wide = try FrameSink.pool(size, kCVPixelFormatType_64RGBAHalf), video = try FrameSink.pool(size, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         // 色の変換はせず、画素の値のまま扱う
         let context = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull(), .cacheIntermediates: false])
         let canvas = CGRect(origin: .zero, size: size)
@@ -229,7 +244,7 @@ enum Smoother {
         let origin = e.videoRange.start.seconds, length = r.upperBound - r.lowerBound
 
         func write(_ b: CVPixelBuffer, _ t: Double) throws {
-            let y = try buffer(video)
+            let y = try FrameSink.buffer(video)
             for (k, v) in [(kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2), (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2), (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2)] {
                 CVBufferSetAttachment(y, k, v, .shouldPropagate)
             }
@@ -259,14 +274,14 @@ enum Smoother {
                 try Task.checkCancellation()
                 guard let raw = s.imageBuffer else { continue }
                 let t = s.presentationTimeStamp.seconds - origin - r.lowerBound
-                let now = try buffer(wide)
+                let now = try FrameSink.buffer(wide)
                 let image = CIImage(cvPixelBuffer: raw, options: [.colorSpace: NSNull()])
                 context.render(image.transformed(by: CGAffineTransform(scaleX: size.width / image.extent.width, y: size.height / image.extent.height), highQualityDownsample: true).clampedToExtent(), to: now, bounds: canvas, colorSpace: nil)
                 if let before {
                     try emit(before.b, before.t)
                     // 始まりより前だけで終わる組や、コマ落ちで大きく空いた所では作らない
                     if t > 0, t - before.t < 0.25 {
-                        let made = try (1..<steps).map { _ in try buffer(wide) }
+                        let made = try (1..<steps).map { _ in try FrameSink.buffer(wide) }
                         try await engine.fill(before.b, now, made)
                         for (i, b) in made.enumerated() { try emit(b, before.t + (t - before.t) * Double(i + 1) / Double(steps)) }
                     }
@@ -350,7 +365,7 @@ final class MotionStore: @unchecked Sendable {
 
     private func file(_ path: String, _ i: Int) -> URL { CacheFolder.folder("motion-v1").appendingPathComponent(CacheFolder.key(CacheFolder.stamp(path) + "#\(i)") + ".json") }
 
-    func prepare(_ path: String, _ r: ClosedRange<Double>, progress: (Double) -> Void) async throws {
+    func prepare(_ path: String, _ r: ClosedRange<Double>, progress: @escaping @Sendable (Double) -> Void) async throws {
         var missing: [Int] = []
         for i in Self.indices(r) where locked({ chunks["\(path)#\(i)"] == nil }) {
             if let d = try? Data(contentsOf: file(path, i)), let c = try? JSONDecoder().decode(Chunk.self, from: d) { locked { chunks["\(path)#\(i)"] = c } } else { missing.append(i) }
@@ -361,14 +376,21 @@ final class MotionStore: @unchecked Sendable {
         let total = Double(max(1, missing.count))
         var done = 0.0
         for run in runs {
-            try await analyze(path, run) { progress((done + $0 * Double(run.count)) / total) }
+            try await analyze(path, run) { [done] in progress((done + $0 * Double(run.count)) / total) }
             done += Double(run.count)
         }
     }
 
-    private func analyze(_ path: String, _ run: ClosedRange<Int>, _ progress: (Double) -> Void) async throws {
+    private func analyze(_ path: String, _ run: ClosedRange<Int>, _ progress: @escaping @Sendable (Double) -> Void) async throws {
         guard let e = await AssetStore.shared.load(path), let track = e.video else { throw CocoaError(.fileReadCorruptFile) }
         let natural = try await track.load(.naturalSize)
+        try await MediaWork.perform { token in
+            try self.measureMotion(path, run, e, track, natural, token, progress)
+        }
+    }
+
+    private func measureMotion(_ path: String, _ run: ClosedRange<Int>, _ e: AssetStore.Entry, _ track: AVAssetTrack,
+                               _ natural: CGSize, _ token: MediaWork.Cancellation, _ progress: (Double) -> Void) throws {
         let k = min(1, 480 / max(natural.width, natural.height))
         let w = max(2, Int(natural.width * k / 2) * 2), h = max(2, Int(natural.height * k / 2) * 2)
         let reader = try AVAssetReader(asset: e.asset)
@@ -384,8 +406,9 @@ final class MotionStore: @unchecked Sendable {
         var made: [Int: Chunk] = [:]
         for i in run { made[i] = Chunk(aspect: natural.height / max(1, natural.width), times: [], motions: []) }
         let tracker = MotionTracker(width: w, height: h)
+        defer { if reader.status == .reading { reader.cancelReading() } }
         while let s = output.copyNextSampleBuffer() {
-            if Task.isCancelled { reader.cancelReading(); throw CancellationError() }
+            try token.check()
             guard let b = s.imageBuffer else { continue }
             let t = s.presentationTimeStamp.seconds - origin
             CVPixelBufferLockBaseAddress(b, .readOnly)

@@ -106,7 +106,7 @@ struct VersionsView: View {
     private func load() async {
         shown = nil; failed = false; stills = []
         guard let e = picked else { return }
-        guard let p = try? Editor.versions.load(e) else { failed = true; return }
+        guard let p = try? Editor.versions.load(e, from: editor.url) else { failed = true; return }
         shown = p
         guard p.duration > 0 else { return }
         // 確かめるための絵なので、時間のかかる仕上げは省く

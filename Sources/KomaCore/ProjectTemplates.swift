@@ -35,6 +35,9 @@ public struct ProjectTemplate: Identifiable, Sendable {
     public let title: String
     public let subtitle: String
     public let ending: String
+    public var usesYear: Bool {
+        category == "一年のまとめ" || structure == .monthly || [title, subtitle, ending].contains { $0.contains("{year}") || $0.contains("{next}") }
+    }
 }
 
 public struct TemplateOptions: Sendable {
@@ -52,7 +55,7 @@ public struct TemplateOptions: Sendable {
     public var year: Int
     public var themeID: String
     public var aspect: AspectPreset
-    public var fps = 30
+    public var fps: FrameRate = 30
     public var pace: Pace
     /// 0 なら自動
     public var targetSeconds: Double
@@ -64,7 +67,8 @@ public struct TemplateOptions: Sendable {
     public var usesSoundEffects = true
     public var seed: UInt64 = 1
 
-    public init(template t: ProjectTemplate, year: Int = 2026) {
+    public static var currentYear: Int { Calendar(identifier: .gregorian).component(.year, from: Date()) }
+    public init(template t: ProjectTemplate, year: Int = Self.currentYear) {
         self.year = year
         func y(_ s: String) -> String { s.replacingOccurrences(of: "{year}", with: String(year)).replacingOccurrences(of: "{next}", with: String(year + 1)) }
         title = y(t.title); subtitle = y(t.subtitle); ending = y(t.ending)
@@ -83,11 +87,25 @@ public enum ProjectTemplates {
     }
 
     public static let all: [ProjectTemplate] = [
+        // 日付や季節を前提としない制作
+        t("profile", "紹介ムービー", "作品づくり", .slideshow, "clean", "acoustic", .normal, 45,
+          title: "はじまりの場所", subtitle: "PROFILE", ending: "Thank you", "見せたい写真と映像を、落ち着いたテンポで紹介。"),
+        t("launch", "製品トレーラー", "作品づくり", .montage, "cinema", "cinematic", .fast, 45,
+          title: "新しいかたち", subtitle: "FIRST LOOK", ending: "Coming soon", "冒頭で細部を見せ、タイトルから全体へ。"),
+        t("verticalPromo", "縦型プロモ", "作品づくり", .montage, "neon", "city", .fast, 30, aspect: .portrait,
+          title: "NEW DROP", subtitle: "COLLECTION", ending: "Discover more", "縦画面で印象を残す短い告知。"),
+        t("portfolio", "作品集", "作品づくり", .collage, "mono", "lofi", .normal, 60,
+          title: "PORTFOLIO", subtitle: "SELECTED WORK", ending: "Contact", "余白とグリッドで作品を並べて見せる。"),
+        t("explainer", "手順の解説", "作品づくり", .slideshow, "paper", "piano", .slow, 0,
+          title: "つくりかた", subtitle: "HOW TO", ending: "完成", "一つずつ長めに見せて、解説を重ねやすく。"),
+        t("stage", "ステージ映像", "作品づくり", .montage, "vhs", "funk", .normal, 60, aspect: .cinema,
+          title: "ON STAGE", subtitle: "LIVE SESSION", ending: "Encore", "ワイド画面とリズムでつなぐライブの予告。"),
+
         // 一年のまとめ
         t("yearStandard", "12か月ふりかえり", "一年のまとめ", .monthly, "clean", "bright", .normal, 0,
           title: "この一年の、ぜんぶ。", subtitle: "1月から12月まで", "1月から12月まで、月の題字をはさんで順に見せる定番。迷ったらこれ。"),
         t("yearCinema", "一年の記録", "一年のまとめ", .monthly, "cinema", "cinematic", .slow, 0,
-          title: "二〇二六年の記録", subtitle: "A YEAR IN MOTION", ending: "Fin.", "黒帯と深い色味で映画の予告編のように見せる。"),
+          title: "{year}年の記録", subtitle: "A YEAR IN MOTION", ending: "Fin.", "黒帯と深い色味で映画の予告編のように見せる。"),
         t("yearBeat", "ベストカット高速ビート", "一年のまとめ", .montage, "neon", "festival", .fast, 60,
           title: "good night, good year", ending: "{next}", "拍ごとに切り替わる60秒。枚数が多いほど映える。"),
         t("yearPaper", "手帳のふりかえり", "一年のまとめ", .monthly, "paper", "acoustic", .normal, 0,
@@ -103,7 +121,7 @@ public enum ProjectTemplates {
         t("yearCountdown", "年越しカウントダウン", "一年のまとめ", .countdown, "neon", "festival", .normal, 0,
           title: "countdown to {next}", ending: "Happy New Year\n{next}", "思い出を10から0まで数え、花火と新年のあいさつで終わる。"),
         t("yearLetter", "縦書きの手紙", "一年のまとめ", .slideshow, "mincho", "piano", .slow, 0,
-          title: "二〇二六年", subtitle: "ありがとうの一年", ending: "来年も\nよろしくね。", "余白とピアノで静かに振り返る。写真中心の年に。"),
+          title: "{year}年", subtitle: "ありがとうの一年", ending: "来年も\nよろしくね。", "余白とピアノで静かに振り返る。写真中心の年に。"),
         t("yearMono", "モノクロームの一年", "一年のまとめ", .monthly, "mono", "lofi", .normal, 0,
           title: "わたしの一年", ending: "また来年。", "色を抜いて、形と光だけで見せる。"),
         t("newYearGreeting", "新年のごあいさつ", "一年のまとめ", .slideshow, "wa", "wa", .normal, 40,

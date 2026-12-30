@@ -44,7 +44,12 @@ import SwiftUI
     private(set) var last: (clip: UUID, start: Int)?
     var mutes = UserDefaults.standard.object(forKey: "narrationMutes") as? Bool ?? true { didSet { UserDefaults.standard.set(mutes, forKey: "narrationMutes") } }
     var countsDown = UserDefaults.standard.object(forKey: "narrationCounts") as? Bool ?? true { didSet { UserDefaults.standard.set(countsDown, forKey: "narrationCounts") } }
-    var isBusy: Bool { switch phase { case .counting, .recording: true; default: false } }
+    var punch = false
+    var replace = true
+    var saving = false
+    private var region:Range<Int>?
+    private var redo:UUID?
+    var isBusy: Bool { if saving { return true }; return switch phase { case .counting, .recording: true; default: false } }
     var micName: String { mic.name }
 
     @ObservationIgnored private var mic: any Mic = SystemMic()
@@ -58,7 +63,7 @@ import SwiftUI
         #if DEBUG
         if let p = ProcessInfo.processInfo.environment["KOMA_FAKE_MIC"] { mic = FakeMic(URL(fileURLWithPath: p)) }
         #endif
-        editor.closePreview(); last = nil; phase = .ready
+        editor.closePreview(); last = nil; punch = false; region = nil; redo = nil; phase = .ready
     }
     func close(_ editor: Editor) { cancel(editor); phase = .closed; last = nil }
 
@@ -68,8 +73,11 @@ import SwiftUI
         return u
     }
 
-    func start(_ editor: Editor) {
-        guard phase == .ready, task == nil else { return }
+    func start(_ editor: Editor, retake: UUID? = nil) {
+        guard phase == .ready, task == nil, !saving else { return }
+        region = retake.flatMap { editor.project.clip($0)?.range } ?? (punch ? editor.cutRange : nil)
+        if punch && region == nil { editor.toast = "先に I と O で区間を指定してください"; return }
+        redo = retake
         task = Task {
             defer { task = nil }
             if mic is SystemMic {
@@ -81,7 +89,9 @@ import SwiftUI
                 guard AVCaptureDevice.default(for: .audio) != nil else { editor.toast = "マイクが見つかりません。つないでから、もう一度押してください"; return }
             }
             isDenied = false
+            guard !Task.isCancelled,phase == .ready else { return }
             editor.playback.pause()
+            if let region { editor.playback.seek(region.lowerBound) }
             if countsDown { for n in [3, 2, 1] { phase = .counting(n); try? await Task.sleep(for: .seconds(1)); if Task.isCancelled { return } } }
             record(editor)
         }
@@ -91,7 +101,7 @@ import SwiftUI
         let play = editor.playback, at = editor.playhead, follows = editor.project.duration > 0 && at < editor.project.duration - 1
         let f = DateFormatter(); f.locale = Locale(identifier: "ja_JP_POSIX"); f.dateFormat = "yyyy-MM-dd HHmmss"
         do {
-            let url = try Self.folder().appendingPathComponent("ナレーション \(f.string(from: Date())).wav")
+            let url = try Self.folder().appendingPathComponent("ナレーション \(f.string(from: Date()))-\(UUID().uuidString.prefix(6)).wav")
             try mic.start(url)
             take = (url, at, follows, play.player.isMuted)
         } catch { phase = .ready; editor.toast = "録音を始められませんでした。\(error.localizedDescription)"; return }
@@ -105,7 +115,13 @@ import SwiftUI
                     let t = play.player.currentTime().seconds - editor.project.seconds(at)
                     if t > 0.02 { offsets.append(mic.time - t) }
                 }
-                if !mic.isAlive || (follows && !play.isPlaying) { await stop(editor); break }
+                let reached = region.map { span in
+                    (follows && play.player.currentTime().seconds >= editor.project.seconds(span.upperBound) &&
+                       mic.time > editor.project.seconds(span.count)*0.8) ||
+                    (!follows && mic.time >= editor.project.seconds(span.count)) ||
+                    mic.time > editor.project.seconds(span.count)+2
+                } ?? false
+                if reached || !mic.isAlive || (follows && !play.isPlaying) { await stop(editor); break }
                 try? await Task.sleep(for: .milliseconds(40))
             }
         }
@@ -120,18 +136,30 @@ import SwiftUI
 
     func stop(_ editor: Editor) async {
         guard phase == .recording, let t = finish(editor) else { return }
-        guard let m = await MediaImporter.item(t.url), m.duration > 0.2 else { editor.toast = "声を録れませんでした。マイクを確かめてください"; return }
-        let lag = max(0, offsets.sorted().dropFirst(offsets.count / 2).first ?? 0)
-        var c = Clip(content: .media(m.id), start: t.start, duration: 1, name: "ナレーション")
-        c.sourceStart = min(lag, m.duration - 0.1)
-        c.duration = max(1, Int((m.duration - c.sourceStart) * Double(editor.project.fps)))
-        // 映像の終わりから先にはみ出して、黒い画面を足さない
-        if t.follows { c.duration = max(1, min(c.duration, editor.project.duration - t.start)) }
-        c.audio.role = .voice; c.audio.ducksMusic = true
-        editor.edit("ナレーション") { p in p.media.append(m); p.place(c, onTrack: p.freeTrack(.audio, for: c.range)) }
-        last = (c.id, t.start)
-        editor.selection = [c.id]; editor.playback.seek(t.start)
-        editor.toast = "声を入れました。鳴っている間は BGM が小さくなります"
+        let original = editor.project.id, target = region, previous = redo
+        saving = true
+        let media = await MediaImporter.item(t.url)
+        saving = false
+        guard original == editor.project.id else { return }
+        guard let m = media, m.duration > (target == nil ? 0.2 : 0.02) else { editor.toast = "声を録れませんでした。マイクを確かめてください"; return }
+        let lag = min(max(0, offsets.sorted().dropFirst(offsets.count / 2).first ?? 0),max(0,m.duration-0.04))
+        let count = max(1,Int((m.duration-lag)*Double(editor.project.fps)))
+        let end = t.follows ? min(editor.project.duration,t.start+count) : t.start+count
+        let span = target ?? t.start..<max(t.start+1,end)
+        do {
+            var id:UUID?
+            try editor.apply(target == nil ? "ナレーション" : "区間を録音") {
+                id = try $0.punchIn(m,range:span,lag:lag,replacing:previous,replaceVoice:target != nil && replace)
+            }
+            if let id, let c = editor.project.clip(id) {
+                last = (c.id,c.start)
+                editor.selection = [c.id]; editor.playback.seek(c.start)
+                editor.toast = c.duration < span.count ? "録れた部分だけに声を入れました。" : "声を入れました。鳴っている間は BGM が小さくなります"
+            }
+        } catch {
+            editor.edit("録音を素材に追加") { $0.media.append(m) }
+            editor.toast = error.localizedDescription + " 録音は素材に残しました。"
+        }
     }
     /// 数えている間や録音中にやめる。録りかけは残さない。
     func cancel(_ editor: Editor) {
@@ -142,10 +170,10 @@ import SwiftUI
     /// 直前のものを外して、同じ所から録り直す。録ったファイルは素材に残る。
     func again(_ editor: Editor) {
         guard phase == .ready, let l = last else { return }
-        if editor.project.clip(l.clip) != nil { editor.edit("ナレーションの録り直し") { $0.delete([l.clip]); $0.pruneEmptyTracks() } }
-        last = nil; editor.playback.pause(); editor.playback.seek(l.start); start(editor)
+        editor.playback.pause(); editor.playback.seek(l.start)
+        start(editor,retake:editor.project.clip(l.clip) == nil ? nil : l.clip)
     }
-    func listen(_ editor: Editor) { if let l = last { editor.playback.seek(l.start); editor.playback.play() } }
+    func listen(_ editor: Editor) { if let l = last,let span = editor.project.clip(l.clip)?.range { editor.playback.audition(span) } }
 }
 
 struct NarrationBar: View {
@@ -179,6 +207,7 @@ struct NarrationBar: View {
                     Text("マイクの使用が許可されていません。システム設定の「プライバシーとセキュリティ」→「マイク」で Koma を許可してください。").font(.system(size: 12)).foregroundStyle(Ink.warn).fixedSize(horizontal: false, vertical: true)
                     Button("設定を開く") { if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(u) } }.buttonStyle(QuietButton())
                 }
+                DialogueCue()
                 HStack(spacing: 14) {
                     Toggle("録音中は映像の音を消す", isOn: $n.mutes).help("スピーカーの音がマイクに入るのを防ぎます。ヘッドホンなら切っても構いません")
                     Toggle("3 つ数えてから", isOn: $n.countsDown)
@@ -189,10 +218,10 @@ struct NarrationBar: View {
                         Button("録り直す") { n.again(editor) }.buttonStyle(QuietButton())
                         Button("続けて別の声を録る") { n.start(editor) }.buttonStyle(QuietButton())
                     } else {
-                        Button { n.start(editor) } label: { Label("ここから録る", systemImage: "mic.fill") }.buttonStyle(MarkButton())
-                        Text("再生位置の映像を流しながら録ります").font(.system(size: 11)).foregroundStyle(Ink.dim)
+                        Button { n.start(editor) } label: { Label(n.punch ? "区間を録る" : "ここから録る", systemImage: "mic.fill") }.buttonStyle(MarkButton())
+                        Text(n.punch ? "区間の終わりで自動停止します" : "再生位置の映像を流しながら録ります").font(.system(size: 11)).foregroundStyle(Ink.dim)
                     }
-                }.lineLimit(1)
+                }.lineLimit(1).disabled(n.saving)
             }
         }.padding(14).frame(maxWidth: 460).background(Ink.raised, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line)).shadow(color: .black.opacity(0.35), radius: 14, y: 4)
     }
@@ -217,3 +246,52 @@ struct NarrationBar: View {
     }
 }
 #endif
+
+private struct DialogueCue:View {
+    @Environment(Editor.self) private var editor
+    private var p:Project { editor.project }
+    private var cues:[Clip] {
+        p.captionTracks.filter { !$0.isHidden }.flatMap { p.captionClips($0.id) }.sorted { $0.start < $1.start }
+    }
+    var body:some View {
+        @Bindable var n = editor.narrator
+        let at = editor.cutRange?.lowerBound ?? editor.playhead
+        let cue = cues.first(where:{ $0.range.contains(at) }) ?? cues.first { $0.start >= at }
+        VStack(alignment:.leading,spacing:6) {
+            HStack(spacing:8) {
+                Toggle("I / O 内で録る",isOn:$n.punch).disabled(editor.cutRange == nil)
+                if n.punch {
+                    Toggle("重なる声を差し替え",isOn:$n.replace)
+                        .help("ロックされていない等速の音声トラックで「声・ナレーション」の区間を差し替えます")
+                    if let r = editor.cutRange { Text(Timecode.string(frame:r.count,fps:p.fps)).monospacedDigit().foregroundStyle(Ink.mark) }
+                }
+            }.toggleStyle(.checkbox)
+            if let c = cue {
+                HStack {
+                    Button { if let before = cues.last(where:{ $0.start < c.start }) { pick(before) } } label:{ Image(systemName:"chevron.left") }.help("前の字幕")
+                    Button("字幕を区間に") { pick(c) }
+                    Button { if let after = cues.first(where:{ $0.start > c.start }) { pick(after) } } label:{ Image(systemName:"chevron.right") }.help("次の字幕")
+                    Text(c.title?.texts.first ?? c.name).lineLimit(2).help(c.title?.texts.first ?? c.name)
+                }.buttonStyle(QuietButton())
+            }
+            if let l = n.last,let take = p.clip(l.clip), let prior = take.takes,!prior.isEmpty {
+                Menu("過去のテイクを聴く（\(prior.count)）") {
+                    ForEach(prior) { source in
+                        Button(p.media(source.id)?.name ?? "以前の録音") {
+                            do {
+                                try editor.apply("ナレーションのテイクを切り替え") { try $0.audition(l.clip,media:source.id) }
+                                n.listen(editor)
+                            } catch { editor.toast = error.localizedDescription }
+                        }
+                    }
+                }.fixedSize()
+            }
+        }.font(.system(size:12)).onChange(of:editor.cutRange) { _,r in if r == nil { n.punch = false } }
+    }
+    private func pick(_ c:Clip) {
+        editor.playback.pause()
+        editor.markedTime.set(c.range)
+        editor.playback.seek(c.start)
+        editor.narrator.punch = true
+    }
+}

@@ -138,7 +138,7 @@ public enum Easing: String, Codable, CaseIterable, Sendable {
 }
 
 public enum AnimProperty: String, Codable, CaseIterable, Sendable {
-    case x, y, scale, rotation, opacity, volume, blur
+    case x, y, scale, rotation, opacity, volume, blur, draw, orbit, tilt, distance, lightAngle
 
     public var label: String {
         switch self {
@@ -149,6 +149,11 @@ public enum AnimProperty: String, Codable, CaseIterable, Sendable {
         case .opacity: "不透明度"
         case .volume: "音量"
         case .blur: "ぼかし"
+        case .draw: "描画の進み"
+        case .orbit: "カメラの方位"
+        case .tilt: "カメラの高さ"
+        case .distance: "カメラの距離"
+        case .lightAngle: "光の向き"
         }
     }
 }
@@ -158,6 +163,13 @@ public struct Keyframe: Codable, Hashable, Sendable {
     public var time: Int
     public var value: Double
     public var easing: Easing
+    public var bezier: BezierTiming?
+    /// カット前の補間区間。弾む動きなど、両端の値が同じ区間でも途中の形を保持する。
+    public struct Section: Codable, Hashable, Sendable {
+        var start: Double, end: Double, amplitude: Double
+    }
+    public var section: Section?
+    func timing(_ x: Double) -> Double { bezier?.value(x) ?? easing(x) }
     public init(time: Int, value: Double, easing: Easing = .easeInOut) {
         self.time = time; self.value = value; self.easing = easing
     }
@@ -169,12 +181,55 @@ public enum KeyframeMath {
         guard let first = keys.first, let last = keys.last else { return nil }
         if time <= Double(first.time) { return first.value }
         if time >= Double(last.time) { return last.value }
-        for i in 1..<keys.count where time < Double(keys[i].time) {
-            let a = keys[i - 1], b = keys[i]
-            let span = Double(max(1, b.time - a.time))
-            return a.value + (b.value - a.value) * b.easing((time - Double(a.time)) / span)
+        var lo = 1, hi = keys.count-1
+        while lo < hi {
+            let mid = lo + (hi-lo)/2
+            if time < Double(keys[mid].time) { hi = mid } else { lo = mid + 1 }
         }
-        return last.value
+        let a = keys[lo-1], b = keys[lo]
+        let span = max(1, Double(b.time) - Double(a.time))
+        let u = (time - Double(a.time)) / span
+        if let s = b.section {
+            let y0 = b.timing(s.start), y1 = b.timing(s.end)
+            let shape = b.timing(s.start + (s.end - s.start) * u) - y0 - (y1 - y0) * u
+            return a.value + (b.value - a.value) * u + shape * s.amplitude
+        }
+        return a.value + (b.value - a.value) * b.timing(u)
+    }
+
+    /// グラフの縦軸。全幅の一部しか動かない場合でも、細かな変化と端の余白を見せる。
+    public static func plotRange(_ keys: [Keyframe], through last: Int,
+                                 limits: ClosedRange<Double>) -> ClosedRange<Double> {
+        guard keys.count > 1, last > 0, let first = value(keys, at: 0), let end = value(keys, at: Double(last)) else { return limits }
+        var low = min(first, end), high = max(first, end)
+        for key in keys where key.time >= 0 && key.time <= last {
+            low = min(low, key.value); high = max(high, key.value)
+        }
+        guard low < high else { return limits }
+        let padding = max((high-low)*0.20, (limits.upperBound-limits.lowerBound)*0.003)
+        let lower = max(limits.lowerBound, low-padding), upper = min(limits.upperBound, high+padding)
+        return lower < upper ? lower...upper : limits
+    }
+
+    static func split(_ keys: [Keyframe], at cut: Int) -> ([Keyframe], [Keyframe]) {
+        guard let v = value(keys, at: Double(cut)) else { return ([], []) }
+        var left = keys.filter { $0.time < cut }
+        var right = keys.filter { $0.time > cut }.map { k in var k = k; k.time -= cut; return k }
+        let boundary = Keyframe(time: cut, value: v, easing: .linear)
+        let atCut = keys.first { $0.time == cut }
+        var end = atCut ?? boundary
+        if atCut == nil,
+           let a = left.last, let b = right.first, b.bezier != nil || b.easing != .linear {
+            let x = Double(cut-a.time) / Double(cut-a.time+b.time)
+            let s = b.section ?? .init(start: 0, end: 1, amplitude: b.value - a.value)
+            let middle = s.start + (s.end-s.start)*x
+            end = b; end.time = cut; end.value = v
+            end.section = .init(start: s.start, end: middle, amplitude: s.amplitude)
+            right[0].section = .init(start: middle, end: s.end, amplitude: s.amplitude)
+        }
+        left.append(end)
+        right.insert(Keyframe(time: 0, value: v, easing: .linear), at: 0)
+        return (left, right)
     }
 }
 
@@ -202,7 +257,7 @@ public struct SeededRandom: RandomNumberGenerator, Sendable {
 }
 
 public enum Timecode {
-    public static func string(frame: Int, fps: Int) -> String {
+    public static func string(frame: Int, fps: FrameRate) -> String {
         let f = max(0, frame)
         let s = f / max(1, fps)
         let base = String(format: "%02d:%02d:%02d", (s / 60) % 60, s % 60, f % max(1, fps))

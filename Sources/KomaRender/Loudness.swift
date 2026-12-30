@@ -42,6 +42,44 @@ public struct LoudnessMeter {
         }
     }
 
+    /// 3 秒の窓を 100 ms ごとに進める。EBU Tech 3342 の絶対・相対ゲートと 10/95 百分位。
+    public var rangeLU:Double? {
+        guard parts.count >= 30 else { return nil }
+        var sum = parts.prefix(29).reduce(0,+), energies = [Double]()
+        for i in 29..<parts.count {
+            sum += parts[i]
+            let mean = sum/30
+            if mean > 1.1724653e-7 { energies.append(mean) }
+            sum -= parts[i-29]
+        }
+        guard !energies.isEmpty else { return nil }
+        let threshold = energies.reduce(0,+)/Double(energies.count)/100
+        let active = energies.filter { $0 >= threshold }.sorted()
+        guard !active.isEmpty else { return nil }
+        let last = active.count-1
+        return 10*log10(active[Int((Double(last)*0.95).rounded())]/active[Int((Double(last)*0.1).rounded())])
+    }
+    /// One point for every completed 100 ms block. Partial windows are
+    /// deliberately left empty so the graph cannot invent a level at the head.
+    public var history:[LoudnessPoint] {
+        var a = 0.0,b = 0.0
+        func lu(_ s:Double)->Double? { s>1e-12 ? -0.691+10*log10(s):nil }
+        return parts.indices.map { i in
+            a += parts[i];b += parts[i]
+            if i>=4 { a -= parts[i-4] }
+            if i>=30 { b -= parts[i-30] }
+            return LoudnessPoint(seconds:Double(i+1)/10,momentary:i>=3 ? lu(a/4):nil,shortTerm:i>=29 ? lu(b/30):nil)
+        }
+    }
+    public var maxShortTerm:Double? {
+        guard parts.count >= 30 else { return nil }
+        var sum = parts.prefix(29).reduce(0,+), high = 0.0
+        for i in 29..<parts.count {
+            sum += parts[i]; high = max(high,sum/30); sum -= parts[i-29]
+        }
+        return high > 1.1724653e-7 ? -0.691 + 10*log10(high) : nil
+    }
+
     public var integrated: Double {
         guard parts.count >= 4 else { return -70 }
         let blocks = (0...(parts.count - 4)).map { (parts[$0] + parts[$0 + 1] + parts[$0 + 2] + parts[$0 + 3]) / 4 }

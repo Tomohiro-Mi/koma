@@ -9,8 +9,29 @@ import Testing
 @Suite(.serialized, .timeLimit(.minutes(1))) struct TimelineTests {
     static let folder = FileManager.default.temporaryDirectory.appendingPathComponent("koma-tests-\(ProcessInfo.processInfo.processIdentifier)")
 
+    @Test func transitionSnapshotSurvivesSubsequentEdits() throws {
+        let m = MediaItem(kind:.video,path:"/test.mov",name:"original",duration:5)
+        var t = Track(kind:.video,name:"V1")
+        var a = Clip(content:.media(m.id),start:0,duration:30)
+        var b = Clip(content:.media(m.id),start:30,duration:30)
+        a.transition = TransitionSpec(type:"fade",duration:5)
+        b.transition = TransitionSpec(type:"dissolve",duration:7)
+        t.clips = [a,b]
+        let windows = RenderPlan.windows(t)
+        let index = RenderPlan.index(windows)
+        try #require(windows.count == 2)
+        #expect(windows[0].from == nil && windows[0].to.id == a.id)
+        #expect(windows[1].start == 27 && windows[1].end == 34)
+        #expect(index[a.id]?.count == 2 && index[b.id]?.count == 1)
+        t.clips[0].isEnabled = false
+        let single = try #require(RenderPlan.windows(t).first)
+        #expect(single.from == nil && single.start == 30 && single.end == 37)
+        t.clips.removeAll()
+        #expect(windows[1].from == a && windows[1].to == b)
+    }
+
     /// 番号 = 素材の先頭から数えたコマ数
-    static func source(_ name: String, seconds: Double = 4, fps: Int = 30, tone: Double = 440, orientation: CGAffineTransform = .identity) async throws -> MediaItem {
+    static func source(_ name: String, seconds: Double = 4, fps: FrameRate = 30, tone: Double = 440, orientation: CGAffineTransform = .identity) async throws -> MediaItem {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let url = folder.appendingPathComponent(name + ".mov")
         if !FileManager.default.fileExists(atPath: url.path) {
@@ -18,7 +39,7 @@ import Testing
         }
         return try #require(await MediaImporter.item(url))
     }
-    static func project(_ items: [MediaItem], fps: Int = 30) -> Project {
+    static func project(_ items: [MediaItem], fps: FrameRate = 30) -> Project {
         var p = Project(name: "t", settings: ProjectSettings(width: 480, height: 270, fps: fps))
         p.media = items
         return p
@@ -30,7 +51,7 @@ import Testing
         g.videoComposition = built.videoComposition(RenderPlan(p), size: p.settings.size)
         g.requestedTimeToleranceBefore = .zero; g.requestedTimeToleranceAfter = .zero
         var out: [Int] = []
-        for f in frames { out.append(SampleMedia.decode(try await g.image(at: CMTime(value: CMTimeValue(f), timescale: CMTimeScale(p.fps))).image)) }
+        for f in frames { out.append(SampleMedia.decode(try await g.image(at: CMTime(value: CMTimeValue(f), timescale: CMTimeScale(p.fps.base))).image)) }
         return out
     }
 

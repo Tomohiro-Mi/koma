@@ -7,7 +7,7 @@ import SwiftUI
 /// 部品の見本を裏で描いて覚えておく
 final class TileStore: @unchecked Sendable {
     static let shared = TileStore()
-    private let cache: NSCache<NSString, CGImageBox> = { let c = NSCache<NSString, CGImageBox>(); c.countLimit = 1400; return c }()
+    private let cache: NSCache<NSString, CGImageBox> = { let c = NSCache<NSString, CGImageBox>(); c.countLimit = 1400; c.totalCostLimit = 112*1024*1024; return c }()
     final class CGImageBox { let image: CGImage; init(_ i: CGImage) { image = i } }
     /// 一度にたくさん頼まれても GPU を占有しないよう 2 本に絞る
     private let queue: OperationQueue = { let q = OperationQueue(); q.maxConcurrentOperationCount = 2; q.qualityOfService = .userInitiated; return q }()
@@ -21,7 +21,7 @@ final class TileStore: @unchecked Sendable {
                 queue.addOperation { [self] in
                     if op.isSet { return c.resume(returning: nil) }
                     let made = autoreleasepool { draw().flatMap { FrameRenderer.shared.cgImage($0, size: size) } }
-                    if let made { cache.setObject(CGImageBox(made), forKey: key as NSString) }
+                    if let made { cache.setObject(CGImageBox(made), forKey:key as NSString,cost:made.bytesPerRow*made.height) }
                     c.resume(returning: made)
                 }
             }

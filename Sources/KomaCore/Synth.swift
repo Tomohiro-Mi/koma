@@ -52,28 +52,34 @@ public struct StereoBuffer: Sendable {
     }
 
     /// Apple Lossless で書き出す
-    public func write(to url: URL) throws {
+    public func write(to url: URL, repetitions: Int = 1) throws {
+        guard (1...32).contains(repetitions) else { throw CocoaError(.fileWriteUnknown) }
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatAppleLossless, AVSampleRateKey: Self.rate, AVNumberOfChannelsKey: 2,
             AVEncoderBitDepthHintKey: 16,
         ]
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let temp = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: temp) }
         do {
             let file = try AVAudioFile(forWriting: temp, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+            defer { file.close() }
             var at = 0
-            while at < count {
-                let n = min(65536, count - at)
-                guard let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(n)) else { break }
+            while at < count * repetitions {
+                try Task.checkCancellation()
+                let pos = at % count
+                let n = min(65536, count - pos)
+                guard let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(n)) else { throw CocoaError(.fileWriteUnknown) }
                 buf.frameLength = AVAudioFrameCount(n)
-                l.withUnsafeBufferPointer { buf.floatChannelData![0].update(from: $0.baseAddress! + at, count: n) }
-                r.withUnsafeBufferPointer { buf.floatChannelData![1].update(from: $0.baseAddress! + at, count: n) }
+                l.withUnsafeBufferPointer { buf.floatChannelData![0].update(from: $0.baseAddress! + pos, count: n) }
+                r.withUnsafeBufferPointer { buf.floatChannelData![1].update(from: $0.baseAddress! + pos, count: n) }
                 try file.write(from: buf)
                 at += n
             }
         }
-        try? FileManager.default.removeItem(at: url)
-        try FileManager.default.moveItem(at: temp, to: url)
+        if FileManager.default.fileExists(atPath: url.path) {
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: temp)
+        } else { try FileManager.default.moveItem(at: temp, to: url) }
     }
 }
 

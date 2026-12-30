@@ -11,6 +11,7 @@ import SwiftUI
     @ObservationIgnored let player = AVPlayer()
     private(set) var time = 0.0
     private(set) var isPlaying = false
+    @ObservationIgnored private var opening: Task<Void,Never>?
     @ObservationIgnored private var observer: Any?
     /// 範囲の中から再生し始めたときは、範囲の終わりで止める
     @ObservationIgnored private var end: Double?
@@ -23,10 +24,17 @@ import SwiftUI
         guard m.kind != .photo else { return }
         player.isMuted = isMuted
         player.actionAtItemEnd = .pause
-        Task {
-            guard let u = await Task.detached(operation: { m.resolvedURL() }).value else { return }
-            player.replaceCurrentItem(with: AVPlayerItem(url: u))
-            seek(m.useRange.lowerBound)
+        // Queue the default position before returning. Match Frame and
+        // scrubbing can override it while a file or network volume resolves.
+        seek(m.useRange.lowerBound)
+        opening = Task { [weak self] in
+            let url = await Task.detached(operation: { m.resolvedURL() }).value
+            guard !Task.isCancelled,let self else { return }
+            self.opening = nil
+            guard let url else { self.pause();return }
+            self.player.replaceCurrentItem(with: AVPlayerItem(url:url))
+            self.chase()
+            if self.isPlaying { self.player.play() }
         }
         observer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in MainActor.assumeIsolated { self?.tick(t.seconds) } }
     }
@@ -49,7 +57,7 @@ import SwiftUI
         target = nil; isSeeking = true
         player.seek(to: CMTime(seconds: min(t, max(0, item.duration - 0.001)), preferredTimescale: 90000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in DispatchQueue.main.async { MainActor.assumeIsolated { self?.isSeeking = false; self?.chase() } } }
     }
-    func close() { pause(); if let observer { player.removeTimeObserver(observer) }; observer = nil; player.replaceCurrentItem(with: nil) }
+    func close() { opening?.cancel();opening = nil;target = nil;pause(); if let observer { player.removeTimeObserver(observer) }; observer = nil; player.replaceCurrentItem(with: nil) }
 }
 
 extension Editor {

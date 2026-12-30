@@ -37,7 +37,8 @@ public enum SampleMedia {
     }
 
     /// 絵と音を指定して動画を作る。音は一定の高さの正弦波（0 なら無音トラックなし）。
-    public static func movie(_ url: URL, size: CGSize, seconds: Double, fps: Int, date: Date? = nil, tone: Double = 440, orientation: CGAffineTransform = .identity, draw: @escaping (Double, CGSize) -> CIImage) async throws {
+    public static func movie(_ url: URL, size: CGSize, seconds: Double, fps: FrameRate, date: Date? = nil, tone: Double = 440, orientation: CGAffineTransform = .identity,
+                             toneLevel: (@Sendable (Double) -> Double)? = nil, draw: @escaping (Double, CGSize) -> CIImage) async throws {
         try? FileManager.default.removeItem(at: url)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         if let date {
@@ -66,7 +67,7 @@ public enum SampleMedia {
         func feedAudio(upTo limit: Double) {
             while let a = audio, sent < Int(min(seconds, limit) * 48000), a.isReadyForMoreMediaData {
                 let n = min(chunk, Int(seconds * 48000) - sent)
-                a.append(toneBuffer(tone, from: sent, count: n)); sent += n
+                a.append(toneBuffer(tone, from: sent, count: n, level: toneLevel)); sent += n
             }
             // 渡し終えたらすぐ閉じる。開いたままだと、続きの音を待って映像も受け取らなくなる
             if let a = audio, sent >= Int(seconds * 48000) { a.markAsFinished(); audio = nil }
@@ -83,18 +84,22 @@ public enum SampleMedia {
             let target = CIRenderDestination(pixelBuffer: b); target.colorSpace = ColorSpaces.video
             for (k, v) in [(kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2), (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2), (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2)] { CVBufferSetAttachment(b, k, v, .shouldPropagate) }
             _ = try FrameRenderer.shared.context.startTask(toRender: draw(t, size).cropped(to: CGRect(origin: .zero, size: size)), to: target).waitUntilCompleted()
-            adaptor.append(b, withPresentationTime: CMTime(value: CMTimeValue(i), timescale: CMTimeScale(fps)))
+            adaptor.append(b, withPresentationTime: fps.time(i))
         }
         video.markAsFinished()
         while audio != nil { feedAudio(upTo: seconds); try await Task.sleep(for: .milliseconds(1)) }
-        writer.endSession(atSourceTime: CMTime(value: CMTimeValue(count), timescale: CMTimeScale(fps)))
+        writer.endSession(atSourceTime: fps.time(count))
         await writer.finishWriting()
         if writer.status != .completed { throw writer.error ?? CocoaError(.fileWriteUnknown) }
     }
 
-    private static func toneBuffer(_ hz: Double, from: Int, count: Int) -> CMSampleBuffer {
+    private static func toneBuffer(_ hz: Double, from: Int, count: Int, level: (@Sendable (Double) -> Double)?) -> CMSampleBuffer {
         var samples = [Float](repeating: 0, count: count * 2)
-        for i in 0..<count { let v = Float(0.25 * sin(2 * .pi * hz * Double(from + i) / 48000)); samples[i * 2] = v; samples[i * 2 + 1] = v }
+        for i in 0..<count {
+            let t = Double(from+i)/48000
+            let v = Float((level?(t) ?? 0.25) * sin(2 * .pi * hz * t))
+            samples[i*2] = v; samples[i*2+1] = v
+        }
         let bytes = samples.count * 4
         var block: CMBlockBuffer?
         CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: bytes, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: bytes, flags: 0, blockBufferOut: &block)
