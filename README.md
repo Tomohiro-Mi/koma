@@ -31,8 +31,23 @@ macOS 用の動画編集アプリです。カメラの切り替え、字幕で�
 | 整音・音楽 | スペクトル修復、Audio Units、音量カーブ、16 バスの WAV 納品、MIDI 記録、曲の長さ調整 | 42〜44 |
 | 共同制作・納品 | 章の編集権と履歴、XML・EDL・OTIO・音声 AAF、画像連番、共有キュー、品質検査、C2PA | 45〜49 |
 | 映画を仕上げる | 23.976 と DCI の画面、カメラ RAW、ACES の色管理、脚本とテイク、アフレコ、立体音響、変更リスト、外部モニター、DCP・IMF | 50〜58 |
+| 手元で操作する | iPad を、ジョグ、色のホイール、フェーダー、ボタンを備えたコントローラにする | 59 |
 
 ![輪郭と発光を元映像に重ねる例](docs/guide/graph.png)
+
+## iPad で操作する
+
+![iPad の Koma Control](docs/guide/ipad-edit.png)
+
+![色のホイールとつまみ](docs/guide/ipad-color.png)
+
+iPad アプリ「Koma Control」で、再生とジョグ、カット、色、音量を手元から操作できます。iPadOS 26 以降が対象です。App Store では配布していないため、Xcode で自分の iPad に入れます。
+
+```sh
+scripts/install-ipad.sh      # iPad をケーブルでつないで実行
+```
+
+Mac では Command + K →「iPad コントローラ」で受け付けを入れ、表示された QR を iPad で読み取ります。通信は暗号化され、QR を読み取った iPad だけがつながります。受け付けは最初は切れています。手順は[ガイドの第 59 章](docs/USER_GUIDE.md)にあります。
 
 ## できること
 
@@ -262,6 +277,6 @@ python3 scripts/build-guide.py    # IPAexゴシックを自動検索。手動指
 scripts/build-app.sh release      # PDF を同梱したアプリとコマンド版を用意
 python3 scripts/build-matrix.py   # 6 製品の比較を検索できる out/Koma-Comparison.html を作成
 scripts/package-app.sh            # 作品と書き出し例を含む ZIP を out に作成
-python3 scripts/check-package.py "/path/to/Koma 3.1.0"  # 展開先の署名、ガイド、練習作品と全フレームを確認
+python3 scripts/check-package.py "/path/to/Koma 3.2.0"  # 展開先の署名、ガイド、練習作品と全フレームを確認
 scripts/sheets.sh 出力先 "transitions titles"   # 見本の一覧画像
 ```

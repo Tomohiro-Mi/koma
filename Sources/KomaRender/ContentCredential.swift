@@ -99,7 +99,7 @@ public enum ContentCredential {
             try fm.createSymbolicLink(at:root.appendingPathComponent("chain.pem"),withDestinationURL:certificate)
             try fm.createSymbolicLink(at:root.appendingPathComponent("signing.pem"),withDestinationURL:key)
             let info: [String:Any] = [
-                "claim_version":2,"claim_generator_info":[["name":"Koma","version":"3.1.0"]],"title":title,
+                "claim_version":2,"claim_generator_info":[["name":"Koma","version":"3.2.0"]],"title":title,
                 "alg":algorithm.rawValue,"sign_cert":"chain.pem","private_key":"signing.pem",
                 "assertions":[["label":"c2pa.actions.v2","data":["actions":[["action":"c2pa.edited"]]]]]
             ]

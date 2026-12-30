@@ -7,3 +7,5 @@ xcuserdata/
 *.app
 *.dmg
 /out/
+!iPad/KomaControl.xcodeproj/
+xcuserdata/

@@ -54,6 +54,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>NSCameraUsageDescription</key><string>選んだカメラで動画を収録し、作品の素材として保存するために使います。</string>
 <key>NSCameraUseContinuityCameraDeviceType</key><true/>
 <key>NSAudioCaptureUsageDescription</key><string>画面収録でシステム音声を含めるときに使います。</string>
+<key>NSLocalNetworkUsageDescription</key><string>iPad のコントローラとつなぐために使います。</string>
+<key>NSBonjourServices</key><array><string>_komacontrol._tcp</string></array>
 <key>NSSpeechRecognitionUsageDescription</key><string>話し声を字幕にするために使います。音声は Mac の中だけで処理します。</string>
 <key>CFBundleDocumentTypes</key><array><dict>
 <key>CFBundleTypeName</key><string>Koma の動画</string><key>CFBundleTypeRole</key><string>Editor</string><key>LSHandlerRank</key><string>Owner</string>

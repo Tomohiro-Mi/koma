@@ -137,6 +137,10 @@ struct TimelineKeymap:Codable,Equatable {
         guard let token = TimelineKeymap.key(for:event),let command = keymap.assignments[token] else { return false }
         if event.isARepeat && !command.hasPrefix("nudge") && !command.hasPrefix("slip") &&
             !command.hasPrefix("roll") && !command.hasPrefix("prev") && !command.hasPrefix("next") { return true }
+        return execute(command)
+    }
+    /// 名前で操作を実行する。キーボードと iPad のコントローラが使う。
+    @discardableResult func execute(_ command:String) -> Bool {
         if command.hasPrefix("tool."),let tool = EditTool(rawValue:String(command.dropFirst(5))) {
             tools(tool);return true
         }

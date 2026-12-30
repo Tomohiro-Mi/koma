@@ -56,6 +56,7 @@ import UniformTypeIdentifiers
     let playback = Playback()
     let narrator = Narrator()
     let monitor = OutputMonitor()
+    let remote = RemoteDesk()
     let capture = CaptureDesk()
     /// 下見している素材
     var source: SourcePreview?

@@ -180,6 +180,10 @@ import ObjectiveC
             if a.contains("start") { editor.monitor.signal = a.contains("pq") ? .pq : .standard;editor.monitor.start(editor,display:CGMainDisplayID(),full:false) }
             if a.contains("stop") { editor.monitor.stop() }
             out.append("monitor \(editor.monitor.isOn) \(editor.monitor.report(editor))")
+        case "remote":
+            if a.contains("start") { editor.remote.start(editor, renew: a.contains("renew")) }
+            if a.contains("stop") { editor.remote.stop() }
+            out.append(editor.remote.report + " " + (editor.remote.pairing?.url.absoluteString ?? "-"))
         case "play": editor.playback.play()
         case "pause": editor.playback.pause()
         case "idle":

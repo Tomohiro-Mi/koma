@@ -53,7 +53,7 @@ enum EditTool: String, Identifiable, CaseIterable {
     case pins
     case paint
     case lens, bus
-    case cinema, frame, script, changes, adr, aces, monitor, raw, spatial
+    case cinema, frame, script, changes, adr, aces, monitor, raw, spatial, remote
     case handoff, captions, markers
     var id: String { rawValue }
     enum Area: String, CaseIterable {
@@ -122,6 +122,7 @@ enum EditTool: String, Identifiable, CaseIterable {
         case .aces: (.image,"作品の色管理","circle.lefthalf.filled.righthalf.striped.horizontal","ACES OCIO Log カメラ 色空間 LogC S-Log3 V-Log C-Log Apple Log HDR SDR P3")
         case .monitor: (.image,"外部モニター","display.2","全画面 出力 HDR EDR PQ HLG P3 2 画面 プレビュー 試写 ディスプレイ")
         case .raw: (.edit,"カメラ RAW の現像","camera.filters","CinemaDNG DNG R3D RED ARRIRAW ARRI ARRICORE BRAW 現像 デベイヤー")
+        case .remote: (.edit,"iPad コントローラ","ipad.landscape","リモート 遠隔 操作 ジョグ ホイール フェーダー タブレット コントロールパネル QR ペアリング")
         case .spatial: (.audio,"立体音響","move.3d","Atmos アトモス ADM BWF オブジェクト ベッド 7.1.2 天井 イマーシブ 定位")
         case .handoff: (.share,"編集データの交換","arrow.left.arrow.right","XML Final Cut FCPXML OTIO EDL プロジェクト 変換")
         case .captions: (.audio,"字幕と言語","captions.bubble","SRT WebVTT TTML iTT Avid DS SubCap 字幕 スタイル 話者")
@@ -190,6 +191,7 @@ enum EditTool: String, Identifiable, CaseIterable {
         case .adr: VoiceTool()
         case .aces: FlowTool()
         case .monitor: MonitorTool()
+        case .remote: RemoteTool()
         case .raw: RawTool()
         case .spatial: SpatialTool()
         case .handoff: HandoffTool()

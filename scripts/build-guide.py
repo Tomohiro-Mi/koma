@@ -45,6 +45,7 @@ GROUPS = {
     42: ("AUDIO", "音の仕上げ", MINT),
     45: ("DELIVERY", "共有と納品", "#FFAF88"),
     50: ("CINEMA", "映画の仕上げ", LILAC),
+    59: ("CONTROL", "手元で操作する", AMBER),
 }
 JP = "KomaJP"
 BOLD = "Helvetica-Bold"
@@ -157,7 +158,7 @@ def link(c, target, x, y, w, h):
 def frame(c, page, section):
     mark(c, M, H-44, 21)
     text(c, M+28, H-41, "Koma", 15, font=BOLD)
-    text(c, M+80, H-40, "3.1     /     USER GUIDE", 8.1, DIM, font=BOLD)
+    text(c, M+80, H-40, "3.2     /     USER GUIDE", 8.1, DIM, font=BOLD)
     text(c, W-M, H-40, section, 8.5, DIM, font=BOLD, align="right")
     line(c, M, H-57, W-M)
     line(c, M, 46, W-M)
@@ -176,11 +177,11 @@ def picture(path):
 
 def cover(c):
     c.bookmarkPage("cover")
-    c.addOutlineEntry("Koma 3.1 ユーザーガイド", "cover")
+    c.addOutlineEntry("Koma 3.2 ユーザーガイド", "cover")
     block(c, 0, 0, W, H, "#17191F")
     mark(c, M, H-72, 41)
     text(c, M+56, H-63, "KOMA     /     VIDEO EDITOR", 10, "#F6F7FA", font=BOLD)
-    text(c, W-M, H-63, "macOS     3.1", 11, AMBER, font=BOLD, align="right")
+    text(c, W-M, H-63, "macOS     3.2", 11, AMBER, font=BOLD, align="right")
     text(c, M-3, H-176, "Koma", 72, "#FFFFFF", font=BOLD)
     text(c, M, H-221, "ユーザーガイド", 27, "#FFFFFF", True)
     text(c, M+1, H-257, "最初のカットから、動きと音の仕上げまで", 13, "#CCD2DC")
@@ -219,7 +220,7 @@ def contents(c, chapters):
             text(c, x+10, y, ja, 10.8, INK, True)
             text(c, x+span, y+1, en, 8.3, DIM, font=BOLD, align="right")
             y -= 3
-        y -= 17.4
+        y -= 16.2
         fs = min(9.8, (span-52)/width(title,1))
         if fs < 8.5 or y < 55:
             raise ValueError(f"Contents overflow at {i} — {title}")
@@ -227,7 +228,7 @@ def contents(c, chapters):
         text(c, x+24, y, title, fs)
         text(c, x+span, y, f"{i+2:02d}", 9, INK, font=BOLD, align="right")
         line(c, x+29+width(title, fs), y+3, x+span-18, "#E0E3E8", 0.4)
-        link(c, f"c{i}", x, y-5, span, 17)
+        link(c, f"c{i}", x, y-5, span, 16)
     c.showPage()
 
 
@@ -385,7 +386,7 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     work = output.with_suffix(".pending.pdf")
     canvas = Canvas(str(work), pagesize=A4, pageCompression=1, invariant=1, lang="ja-JP")
-    canvas.setTitle("Koma 3.1 ユーザーガイド")
+    canvas.setTitle("Koma 3.2 ユーザーガイド")
     canvas.setAuthor("Koma")
     canvas.setSubject("macOS の動画編集・モーション・3D・音声と音楽・書き出し")
     cover(canvas)
